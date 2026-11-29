@@ -1,0 +1,38 @@
+{
+  "name": "tests-node-test-reporter",
+  "version": "0.1.0",
+  "description": "A reporter for Node's built-in test runner (node --test) that reports every test to a Test Studio core, following the test runner specification v1.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=26.13"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./tracectx": {
+      "types": "./dist/tracectx.d.ts",
+      "default": "./dist/tracectx.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "test": "npm run build && node --test --test-concurrency=1 \"test/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "eslint": "9.39.5",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.72.2"
+  }
+}
