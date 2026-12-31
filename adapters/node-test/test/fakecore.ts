@@ -34,6 +34,8 @@ export interface FakeCore {
   calls: string[];
   /** The `project` each open or attach carried, in order. */
   projects: unknown[];
+  /** The `mocks` each open or attach asked for, in order; undefined when the body had none. */
+  mocks: unknown[];
   close(): Promise<void>;
 }
 
@@ -45,6 +47,12 @@ export interface FakeCore {
 export interface FakeOptions {
   startFault?: (stepId: string) => 'refuse' | 'drop' | 'accept-then-drop' | undefined;
   resultFault?: (stepId: string) => 'refuse' | undefined;
+  /** The `endpoints` the answer to an open or attach names. */
+  endpoints?: Record<string, unknown>;
+  /** The open is refused (422) with a reason. */
+  refuseOpen?: boolean;
+  /** How long the answer to an open or attach is held back, so a caller that does not wait for it is seen. */
+  openDelayMs?: number;
 }
 
 /** The credential a leg run must present to attach a test run. */
@@ -68,7 +76,7 @@ function send(res: http.ServerResponse, status: number, doc: unknown): void {
 export async function startFakeCore(versions: string[] = ['v1'], options: FakeOptions = {}): Promise<FakeCore> {
   const credential = `cred-${randomBytes(8).toString('hex')}`;
   const core: FakeCore = {
-    url: '', credential, steps: new Map(), evidence: [], events: [], closed: [], auth: [], calls: [], projects: [],
+    url: '', credential, steps: new Map(), evidence: [], events: [], closed: [], auth: [], calls: [], projects: [], mocks: [],
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
   const server = http.createServer((req, res) => {
@@ -89,8 +97,12 @@ async function handle(core: FakeCore, versions: string[], options: FakeOptions, 
     return send(res, 401, { message: 'the leg credential is missing or wrong', reason_code: 'credential-refused' });
   }
   if (req.method === 'POST' && (path === '/v1/test-runs' || /^\/v1\/runs\/[^/]+\/test-runs$/u.test(path))) {
-    core.projects.push((JSON.parse(data.toString('utf8')) as Record<string, unknown>)['project']);
-    return send(res, 201, { test_run_id: 'tr-fake0001', run_id: 'run-fake0001', credential: core.credential });
+    const asked = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+    core.projects.push(asked['project']);
+    core.mocks.push(asked['mocks']);
+    if (options.openDelayMs !== undefined) await new Promise((resolve) => setTimeout(resolve, options.openDelayMs));
+    if (options.refuseOpen === true) return send(res, 422, { message: 'no such mock', reason_code: 'request-invalid' });
+    return send(res, 201, { test_run_id: 'tr-fake0001', run_id: 'run-fake0001', credential: core.credential, ...(options.endpoints === undefined ? {} : { endpoints: options.endpoints }) });
   }
   const m = /^\/v1\/test-runs\/tr-fake0001\/(steps|step-results|events|close)$/u.exec(path);
   const doc = data.length > 0 && req.method === 'POST' ? (JSON.parse(data.toString('utf8')) as Record<string, unknown>) : {};

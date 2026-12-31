@@ -8,7 +8,9 @@ import path from 'node:path';
 import { describe, test } from 'node:test';
 import { CoreClient, RETRY } from '../src/client.ts';
 import { collectEvidence, evidenceKind, sha256 } from '../src/evidence.ts';
+import { askFromThread, OpeningError } from '../src/opening.ts';
 import { errorText, mapOutcome, stripAnsi, type ResultLike, type TestLike } from '../src/outcome.ts';
+import TestStudioReporter from '../src/reporter.ts';
 import { stepTrace, traceHeaders, ENV_STEP_FILE } from '../src/tracectx.ts';
 import { addResult, emptyCounts, verdictOf } from '../src/wire.ts';
 
@@ -151,6 +153,51 @@ describe('the client', () => {
     const answer = await new CoreClient({ redact: (s) => s.replaceAll('127.0.0.1', '[redacted]'), say: () => undefined }).send({ method: 'GET', url: 'http://127.0.0.1:1/x' });
     assert.equal(answer.status, 0);
     assert.ok(!(answer.error ?? '').includes('127.0.0.1'));
+  });
+});
+
+// The calling thread is blocked while it asks, so no server of this file could answer it.
+describe('a request carried while the caller is blocked', () => {
+  const request = { method: 'GET', url: 'http://127.0.0.1:1/x' } as const;
+
+  test('comes back with the client\'s answer, from the source form of the thread too', () => {
+    const { answer, lines } = askFromThread(request, 30_000);
+    assert.equal(answer.status, 0);
+    assert.ok((answer.error ?? '') !== '');
+    assert.deepEqual(lines, []);
+  });
+
+  for (const [name, code] of [['never answers', 'setInterval(() => {}, 1000)'], ['dies', 'process.exit(1)']] as const) {
+    test(`is given up at the deadline when the thread ${name}`, () => {
+      assert.throws(() => askFromThread(request, 500, new URL(`data:text/javascript,${encodeURIComponent(code)}`)), OpeningError);
+    });
+  }
+
+  test('the thread gets the environment of the process, without the credentials and the inherited addresses', () => {
+    const removed = ['MOCKS_RUN_TOKEN', 'TESTS_RUN_TOKEN', 'TESTS_MOCK_ENDPOINTS'];
+    const names = [...removed, 'HARMLESS_SETTING'];
+    const saved = names.map((name) => [name, process.env[name]] as const);
+    for (const name of names) process.env[name] = 'set-before-the-reporter';
+    try {
+      new TestStudioReporter();
+      // A thread of the test's own: it answers with the names it finds in its environment.
+      const code = `
+        import { workerData } from 'node:worker_threads';
+        const { port, done } = workerData;
+        const found = ${JSON.stringify(names)}.filter((name) => name in process.env);
+        port.postMessage({ answer: { status: 0, body: '' }, lines: found });
+        Atomics.store(done, 0, 1);
+        Atomics.notify(done, 0);
+      `;
+      const { lines } = askFromThread(request, 30_000, new URL(`data:text/javascript,${encodeURIComponent(code)}`));
+      assert.deepEqual(lines, ['HARMLESS_SETTING']);
+    } finally {
+      // The reporter has removed the other three; only the harmless one is this test's to remove.
+      delete process.env['HARMLESS_SETTING'];
+      for (const [name, value] of saved) {
+        if (value !== undefined) process.env[name] = value;
+      }
+    }
   });
 });
 

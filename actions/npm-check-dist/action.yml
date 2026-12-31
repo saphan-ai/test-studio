@@ -1,0 +1,11 @@
+name: npm-check-dist
+description: Rebuild and compare with the committed dist/; a difference is a failed case naming the file.
+outputs:
+  junit:
+    description: Path of the JUnit report, relative to the job's work directory.
+    value: npm-check-dist.junit.xml
+runs:
+  using: composite
+  steps:
+    - run: npm-check-dist
+      shell: saphan-proc

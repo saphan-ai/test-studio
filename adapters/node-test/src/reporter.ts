@@ -13,10 +13,13 @@ import {
   ADAPTER_VERSION,
   addResult,
   emptyCounts,
+  encodeEndpoints,
   ENV_CORE_URL,
   ENV_LEG_RUN_ID,
   ENV_LEG_TOKEN,
+  ENV_MOCK_ENDPOINTS,
   ENV_MOCKS_CORE_URL,
+  ENV_NODE_MOCKS,
   ENV_RESULT_FILE,
   ENV_RUN_TOKEN,
   firstSet,
@@ -25,6 +28,7 @@ import {
   HEADER_STEP_ID,
   SPEC_VERSION,
   timestamp,
+  unusableMock,
   verdictOf,
   type Counts,
   type OpenedRun,
@@ -44,21 +48,27 @@ const REDACTED = '[redacted]';
 interface Startup {
   env: Record<string, string>;
   stepDir: string;
+  /** The mocks to ask the open for; none inside a leg, which has its mocks already. */
+  mocks: string[];
 }
 
 /**
  * Runs when Node loads the reporter, which is before it starts any test file: the credentials are
  * read once and removed from the environment the test processes will inherit, and the directory
- * the tests read their trace context from is named in that environment.
+ * the tests read their trace context from is named in that environment. An inherited
+ * TESTS_MOCK_ENDPOINTS is removed too: it holds the addresses of another run's mocks.
  */
 function prepare(): Startup {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
   Reflect.deleteProperty(process.env, ENV_LEG_TOKEN);
   Reflect.deleteProperty(process.env, ENV_RUN_TOKEN);
+  Reflect.deleteProperty(process.env, ENV_MOCK_ENDPOINTS);
+  const asked = (env[ENV_NODE_MOCKS] ?? '').split(',').map((name) => name.trim()).filter((name) => name !== '');
+  const mocks = (env[ENV_LEG_RUN_ID] ?? '') === '' ? asked : [];
   const stepDir = mkdtempSync(path.join(tmpdir(), 'tests-node-test-'));
   process.env[ENV_STEP_DIR] = stepDir;
-  return { env, stepDir };
+  return { env, stepDir, mocks };
 }
 
 const startup = prepare();
@@ -102,6 +112,7 @@ function chunkText(chunk: unknown): string {
 class Session {
   private readonly env: Record<string, string>;
   private readonly stepDir: string;
+  private readonly mocks: readonly string[];
   private readonly secrets: string[] = [];
   private readonly client: CoreClient;
   private readonly items = new Map<string, Item>();
@@ -128,13 +139,19 @@ class Session {
   /** How many lines the reporter has printed on its own error output. */
   private lines = 0;
 
-  constructor(start: Startup) {
+  constructor(start: Startup, mocks: readonly string[]) {
     this.env = start.env;
     this.stepDir = start.stepDir;
+    this.mocks = mocks;
     for (const name of [ENV_LEG_TOKEN, ENV_RUN_TOKEN]) this.addSecret(this.env[name]);
     this.client = new CoreClient({ redact: (s) => this.redact(s), say: (l) => this.say(l) });
     this.project = projectName(this.env, process.cwd());
     this.enqueue(() => this.begin());
+  }
+
+  /** Settles when the work queued so far is done; it never rejects, a failure is said and remembered. */
+  settled(): Promise<void> {
+    return this.queue;
   }
 
   /** Takes one event of the runner. It only queues work: the runner is never kept waiting for the core. */
@@ -311,7 +328,7 @@ class Session {
     const linesBefore = this.lines;
     const answer =
       leg === ''
-        ? await this.client.send({ method: 'POST', url: `${this.coreURL}/v1/test-runs`, headers, json: { project: this.project } })
+        ? await this.client.send({ method: 'POST', url: `${this.coreURL}/v1/test-runs`, headers, json: { project: this.project, ...(this.mocks.length === 0 ? {} : { mocks: this.mocks }) } })
         : await this.client.send({ method: 'POST', url: `${this.coreURL}/v1/runs/${encodeURIComponent(leg)}/test-runs`, token: this.env[ENV_LEG_TOKEN] ?? '', headers, json: { project: this.project } });
     let opened: OpenedRun | undefined;
     try {
@@ -338,7 +355,16 @@ class Session {
       this.fail(`refused [mocks-core-mismatch]: ${ENV_MOCKS_CORE_URL} is ${mocksEnv} and the core's answer names ${mocksAnswer}, which must be one service. NEXT — start the leg again with matching endpoints.`);
       return false;
     }
+    const unusable = this.mocks.length === 0 ? undefined : unusableMock(opened.endpoints);
+    if (unusable !== undefined) {
+      // Before `opened` is kept and the variable set: the tests run, and the core is sent nothing more.
+      this.fail(`the core's answer gives no usable address for the mock ${unusable}, so the tests run without ${ENV_MOCK_ENDPOINTS}. NEXT — check the core at ${ENV_CORE_URL[0]}: each mock of its answer needs a protocol and a url.`);
+      return false;
+    }
     this.opened = opened;
+    const endpoints = this.mocks.length === 0 ? undefined : encodeEndpoints(opened.endpoints);
+    // The test processes start with the environment this process has then.
+    if (endpoints !== undefined) process.env[ENV_MOCK_ENDPOINTS] = endpoints;
     await this.emit('run.opened', '', '', `test run opened for project ${this.project}`);
     return true;
   }
@@ -600,9 +626,21 @@ function parentKeyOf(d: TestEventData): string {
   return d.parentId === undefined || d.parentId === 0 ? '' : `${procOf(d)}|${d.parentId}`;
 }
 
+/**
+ * A run that asks for mocks is opened while Node loads this module, and the load waits for it: Node
+ * starts no test file before, so every one of them finds the mocks' addresses in its environment.
+ */
+let waiting: Session | undefined;
+if (startup.mocks.length > 0) {
+  waiting = new Session(startup, startup.mocks);
+  await waiting.settled();
+}
+
 /** The reporter Node calls: it takes the stream of events and reports each test as it ends. */
 export default async function* reporter(source: AsyncIterable<RunnerEvent>): AsyncGenerator<string, void> {
-  const session = new Session(startup);
+  // The run opened above belongs to the first call; a reporter named again opens its own, without mocks.
+  const session = waiting ?? new Session(startup, []);
+  waiting = undefined;
   try {
     for await (const event of source) session.handle(event);
   } finally {

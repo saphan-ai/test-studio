@@ -1,0 +1,7 @@
+File: busy
+Type: cpu
+Time: 2026-12-23 19:10:32 UTC
+Duration: 1.50hrs, Total samples = 2hrs (100%)
+Showing nodes accounting for 2hrs, 100% of 2hrs total
+      flat  flat%   sum%        cum   cum%
+      2hrs   100%   100%       2hrs   100%  main.busy

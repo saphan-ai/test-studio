@@ -2,11 +2,18 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime/pprof"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/saphan-ai/test-studio/conformance/internal/schemas"
 )
@@ -217,6 +224,7 @@ func TestWrittenResultsValidateAgainstSchema(t *testing.T) {
 		k6("k6-slow.json", "--open-model"),
 		k6("k6-ok.json", "--open-model", "--fault", "kill upstream"),
 		k6("k6-failing.json", "--open-model", "--fault", "kill upstream"),
+		k6("k6-ok.json", "--open-model", "--cpu-profile-top", data("pprof-top-cpu-ok.txt"), "--process", "svc", "--max-rss-bytes", "4096"),
 	}
 	for _, args := range runs {
 		_, out, path := runQA(t, args...)
@@ -404,5 +412,202 @@ func TestEveryTestDataInputValidatesAgainstSchema(t *testing.T) {
 		default:
 			t.Fatalf("%s: exit = %d\n%s", input, code, out)
 		}
+	}
+}
+
+func processFlags(top string) []string {
+	return []string{"--cpu-profile-top", top, "--process", "svc", "--max-rss-bytes", "4096"}
+}
+
+func TestRealCPUProfileFillsProcessAndBudget(t *testing.T) {
+	dir := t.TempDir()
+	profPath := filepath.Join(dir, "cpu.prof")
+	f, err := os.Create(profPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pprof.StartCPUProfile(f); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(300 * time.Millisecond)
+	n := 0
+	for time.Now().Before(deadline) {
+		n++
+	}
+	pprof.StopCPUProfile()
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Fatal("busy loop did no work")
+	}
+
+	topPath := filepath.Join(dir, "cpu.top")
+	cmd := exec.Command("go", "tool", "pprof", "-top", profPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go tool pprof -top: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(topPath, out, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, path := runQA(t, k6("k6-ok.json", append([]string{"--open-model"}, processFlags(topPath)...)...)...)
+	if code != 0 {
+		t.Fatalf("exit = %d\n%s", code, stdout)
+	}
+	res := readResult(t, path)
+	procs, ok := res["processes"].([]any)
+	if !ok || len(procs) != 1 {
+		t.Fatalf("processes = %v", res["processes"])
+	}
+	entry := procs[0].(map[string]any)
+	cpu, ok := entry["cpu_seconds"].(float64)
+	if !ok || cpu <= 0 {
+		t.Fatalf("cpu_seconds = %v, want > 0", entry["cpu_seconds"])
+	}
+	if entry["name"] != "svc" {
+		t.Fatalf("name = %v", entry["name"])
+	}
+	if entry["max_rss_bytes"] != float64(4096) {
+		t.Fatalf("max_rss_bytes = %v", entry["max_rss_bytes"])
+	}
+
+	below := cpu / 2
+	if below <= 0 {
+		below = cpu / 2
+	}
+	above := cpu * 2
+	if above <= cpu {
+		above = cpu + 1
+	}
+
+	writeBudgets := func(limit float64) string {
+		p := filepath.Join(dir, fmt.Sprintf("budgets-%s.yaml", strconv.FormatFloat(limit, 'f', -1, 64)))
+		body := fmt.Sprintf("qa.budget.process_cpu_seconds_max: %s\n", strconv.FormatFloat(limit, 'f', -1, 64))
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	code, stdout, path = runQA(t, k6("k6-ok.json", append([]string{"--open-model", "--budgets", writeBudgets(below)}, processFlags(topPath)...)...)...)
+	if code != 1 || !strings.Contains(stdout, "BREACH") || !strings.Contains(stdout, "qa.budget.process_cpu_seconds_max") {
+		t.Fatalf("limit below reading: exit = %d\n%s", code, stdout)
+	}
+	if readResult(t, path)["verdict"] != "breach" {
+		t.Fatal("result verdict is not breach")
+	}
+
+	code, stdout, _ = runQA(t, k6("k6-ok.json", append([]string{"--open-model", "--budgets", writeBudgets(above)}, processFlags(topPath)...)...)...)
+	if code != 0 {
+		t.Fatalf("limit above reading: exit = %d\n%s", code, stdout)
+	}
+}
+
+func TestProcessFlagsMustBeGivenTogether(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--cpu-profile-top", data("pprof-top-cpu-ok.txt")}, "--process"},
+		{[]string{"--process", "svc"}, "--cpu-profile-top"},
+		{[]string{"--max-rss-bytes", "4096"}, "--cpu-profile-top"},
+		{[]string{"--cpu-profile-top", data("pprof-top-cpu-ok.txt"), "--process", "svc"}, "--max-rss-bytes"},
+		// The usage line names every flag, so the want is the refusal's own text.
+		{[]string{"--cpu-profile-top", "", "--process", "svc", "--max-rss-bytes", "4096"}, "missing --cpu-profile-top <file>"},
+		{[]string{"--cpu-profile-top", data("pprof-top-cpu-ok.txt"), "--process", "", "--max-rss-bytes", "4096"}, "missing --process <name>"},
+	}
+	for _, c := range cases {
+		code, out, path := runQA(t, k6("k6-ok.json", append([]string{"--open-model"}, c.args...)...)...)
+		if code != 2 || !strings.Contains(out, c.want) {
+			t.Fatalf("%v: exit = %d, want 2 naming %s\n%s", c.args, code, c.want, out)
+		}
+		requireNoFile(t, path)
+	}
+}
+
+func TestCommittedCPUProfileWritesProcess(t *testing.T) {
+	code, out, path := runQA(t, k6("k6-ok.json", append([]string{"--open-model"}, processFlags(data("pprof-top-cpu-ok.txt"))...)...)...)
+	if code != 0 {
+		t.Fatalf("exit = %d\n%s", code, out)
+	}
+	if !strings.Contains(out, processRemarkLine+"\n") {
+		t.Fatalf("missing process remark:\n%s", out)
+	}
+	res := readResult(t, path)
+	procs := res["processes"].([]any)
+	entry := procs[0].(map[string]any)
+	if entry["cpu_seconds"] != 0.09 {
+		t.Fatalf("cpu_seconds = %v, want 0.09", entry["cpu_seconds"])
+	}
+	found := false
+	for _, b := range res["budgets"].([]any) {
+		m := b.(map[string]any)
+		if m["key"] == "qa.budget.process_cpu_seconds_max" {
+			found = true
+			if m["actual"] != 0.09 {
+				t.Fatalf("budget actual = %v", m["actual"])
+			}
+		}
+	}
+	if !found {
+		t.Fatal("process CPU budget missing from a profiled result")
+	}
+
+	schema, err := schemas.Compile(schemaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := schema.Validate(doc); err != nil {
+		t.Fatalf("profiled result does not validate: %v\n%s", err, raw)
+	}
+}
+
+func TestProcessCPUBudgetWithoutProfileIsRefused(t *testing.T) {
+	code, out, path := runQA(t, k6("k6-ok.json", "--open-model", "--budgets", data("budgets-process-cpu.yaml"))...)
+	if code != 2 || !strings.Contains(out, "qa.budget.process_cpu_seconds_max") {
+		t.Fatalf("exit = %d, want 2 naming qa.budget.process_cpu_seconds_max\n%s", code, out)
+	}
+	requireNoFile(t, path)
+}
+
+func TestK6OkWithoutProfileMatchesBaseBytes(t *testing.T) {
+	_, out, path := runQA(t, k6("k6-ok.json", "--open-model")...)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("result not written: %v\n%s", err, out)
+	}
+	sum := sha256.Sum256(raw)
+	got := hex.EncodeToString(sum[:])
+	const base = "f8004378d4f23e7737e7b14f41761217d394afdd1d3e6273e0b9a07e377ce9f4"
+	if got != base {
+		t.Fatalf("digest = %s, want base %s\n%s", got, base, raw)
+	}
+}
+
+func TestProfileInputErrorsNameTheFile(t *testing.T) {
+	files := []string{
+		"pprof-top-no-total.txt",
+		"pprof-top-two-totals.txt",
+		"pprof-top-unknown-unit.txt",
+		"pprof-top-not-cpu.txt",
+		"pprof-top-negative.txt",
+		"pprof-top-nan.txt",
+	}
+	for _, file := range files {
+		code, out, path := runQA(t, k6("k6-ok.json", append([]string{"--open-model"}, processFlags(data(file))...)...)...)
+		if code != 2 || !strings.Contains(out, file) {
+			t.Fatalf("%s: exit = %d, want 2 naming the file\n%s", file, code, out)
+		}
+		requireNoFile(t, path)
 	}
 }

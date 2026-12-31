@@ -51,7 +51,7 @@ func codes(rs []Refusal) []string {
 
 func TestTheCatalogueActionsAreAdmitted(t *testing.T) {
 	t.Parallel()
-	for _, id := range []string{"go-build", "go-vet"} {
+	for _, id := range []string{"go-build", "go-vet", "go-test-diff"} {
 		t.Run(id, func(t *testing.T) {
 			t.Parallel()
 			rs, err := Validate(filepath.Join("..", id, "action.yml"))

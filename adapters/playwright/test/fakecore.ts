@@ -29,9 +29,17 @@ export interface FakeCore {
   closed: Array<Record<string, unknown>>;
   /** Authorization headers seen, in order, with the path they came with. */
   auth: Array<{ path: string; header: string | undefined }>;
-  /** The project of every open or attach, in order, with the path it was sent to. */
-  opened: Array<{ path: string; project: unknown }>;
+  /** The project and the mocks of every open or attach, in order, with the path it was sent to. */
+  opened: Array<{ path: string; project: unknown; mocks: unknown }>;
   close(): Promise<void>;
+}
+
+/** How the core answers an open or attach. */
+export interface OpenAnswer {
+  /** The `endpoints` of the answer. */
+  endpoints?: Record<string, unknown>;
+  /** Refuse the open with 403 and this reason code instead. */
+  refuse?: string;
 }
 
 /** The credential a leg run must present to attach a test run. */
@@ -52,21 +60,21 @@ function send(res: http.ServerResponse, status: number, doc: unknown): void {
 }
 
 /** Starts a core on loopback. `versions` is what GET /v1/spec serves. */
-export async function startFakeCore(versions: string[] = ['v1']): Promise<FakeCore> {
+export async function startFakeCore(versions: string[] = ['v1'], open: OpenAnswer = {}): Promise<FakeCore> {
   const credential = `cred-${randomBytes(8).toString('hex')}`;
   const core: FakeCore = {
     url: '', credential, steps: new Map(), evidence: [], events: [], closed: [], auth: [], opened: [],
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
   const server = http.createServer((req, res) => {
-    void handle(core, versions, req, res).catch((err: unknown) => send(res, 500, { message: String(err), reason_code: 'internal' }));
+    void handle(core, versions, open, req, res).catch((err: unknown) => send(res, 500, { message: String(err), reason_code: 'internal' }));
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   core.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return core;
 }
 
-async function handle(core: FakeCore, versions: string[], req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+async function handle(core: FakeCore, versions: string[], open: OpenAnswer, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   const path = new URL(req.url ?? '/', 'http://x').pathname;
   const data = await body(req);
   core.auth.push({ path, header: req.headers.authorization });
@@ -75,8 +83,10 @@ async function handle(core: FakeCore, versions: string[], req: http.IncomingMess
     return send(res, 401, { message: 'the leg credential is missing or wrong', reason_code: 'credential-refused' });
   }
   if (req.method === 'POST' && (path === '/v1/test-runs' || /^\/v1\/runs\/[^/]+\/test-runs$/u.test(path))) {
-    core.opened.push({ path, project: (JSON.parse(data.toString('utf8')) as Record<string, unknown>)['project'] });
-    return send(res, 201, { test_run_id: 'tr-fake0001', run_id: 'run-fake0001', credential: core.credential });
+    const asked = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+    core.opened.push({ path, project: asked['project'], mocks: asked['mocks'] });
+    if (open.refuse !== undefined) return send(res, 403, { message: 'the open is refused', reason_code: open.refuse });
+    return send(res, 201, { test_run_id: 'tr-fake0001', run_id: 'run-fake0001', credential: core.credential, ...(open.endpoints === undefined ? {} : { endpoints: open.endpoints }) });
   }
   const m = /^\/v1\/test-runs\/tr-fake0001\/(steps|step-results|events|close)$/u.exec(path);
   const doc = data.length > 0 && req.method === 'POST' ? (JSON.parse(data.toString('utf8')) as Record<string, unknown>) : {};

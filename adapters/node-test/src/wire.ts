@@ -16,6 +16,9 @@ export const ENV_LEG_RUN_ID = 'MOCKS_RUN_ID';
 export const ENV_LEG_TOKEN = 'MOCKS_RUN_TOKEN';
 export const ENV_MOCKS_CORE_URL = 'MOCKS_CORE_URL';
 export const ENV_RUN_TOKEN = 'TESTS_RUN_TOKEN';
+export const ENV_MOCK_ENDPOINTS = 'TESTS_MOCK_ENDPOINTS';
+/** A setting of this adapter, not of the specification: the mocks a standalone run asks for, separated by commas. */
+export const ENV_NODE_MOCKS = 'TESTS_NODE_MOCKS';
 
 export const HEADER_SPEC_VERSION = 'Tests-Spec-Version';
 export const HEADER_EVIDENCE_KIND = 'Tests-Evidence-Kind';
@@ -38,6 +41,37 @@ export interface OpenedRun {
   credential: string;
   run_credential?: string;
   mocks_core_url?: string;
+  endpoints?: Record<string, MockEndpoint>;
+}
+
+/** Where one mock listens: all of the answer's entry that a test is given. */
+export interface MockEndpoint {
+  protocol: string;
+  url: string;
+}
+
+/**
+ * The value of TESTS_MOCK_ENDPOINTS (specification section 4): `protocol` and `url` of each mock
+ * and nothing else, so that nothing beside them in the answer enters a test's environment.
+ * Undefined when the answer names no mock.
+ */
+export function encodeEndpoints(endpoints: OpenedRun['endpoints']): string | undefined {
+  const mocks = Object.entries(endpoints ?? {}).map(([name, e]): [string, MockEndpoint] => [name, { protocol: String(e.protocol), url: String(e.url) }]);
+  return mocks.length === 0 ? undefined : JSON.stringify(Object.fromEntries(mocks));
+}
+
+/**
+ * The first mock of the open answer's `endpoints` with no usable address, its name quoted and
+ * escaped so that it stays on one line; undefined when every entry is usable. An entry is usable
+ * only when it is an object whose `protocol` and `url` are both non-empty strings, and a list of
+ * entries names no mock, so none of it is usable.
+ */
+export function unusableMock(endpoints: unknown): string | undefined {
+  const found = Object.entries(endpoints ?? {}).find(([, entry]: [string, unknown]) => {
+    const { protocol, url } = (entry ?? {}) as { protocol?: unknown; url?: unknown };
+    return Array.isArray(endpoints) || typeof protocol !== 'string' || protocol === '' || typeof url !== 'string' || url === '';
+  });
+  return found === undefined ? undefined : JSON.stringify(found[0]).replace(/[\u007f-\u009f\u2028\u2029]/gu, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 export interface StepStarted {

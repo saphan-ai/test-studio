@@ -36,7 +36,7 @@ On Unix the adapter starts in a process group of its own and the whole group is 
 
 ### The adapter never reaches a mock directly
 
-An adapter may change a mock's behaviour only through the Mock Studio core's operations. The check `mock-control-bypass` fails if any call reaches a mock's own address.
+An adapter may change a mock's behaviour only through the Mock Studio core's operations. The check `mock-control-bypass` fails if any call reaches a mock's own address, except a test's own use of it: a `POST` to exactly that address with a `traceparent` the core handed out. The suite cannot tell such a call from one the adapter itself makes in the same form.
 
 ### A check that has nothing to measure fails
 
@@ -44,7 +44,7 @@ A check that measures something the adapter must do fails when there is nothing 
 
 ## Weaknesses found and fixed
 
-Each was found before the first release.
+Each was found before the first release. The cited commits are in the development history, and this repository is published one commit per release.
 
 - **A data race in the stand-in core.** `SetURLs` and `LegEnv` wrote and read shared state without the lock every handler holds. Under the race detector over real sockets this gave 16 reports and 3 failing socket tests on a fresh clone. Fixed in `d94c070`: both take the recorder's lock.
 - **A timeout that did not bound children.** The suite killed the adapter at the timeout but not what the adapter had started; a grandchild holding standard output kept the run alive past `--timeout`. Fixed in `bfec51c`: the adapter runs in its own process group, the group is killed, and a wait delay closes the pipes.

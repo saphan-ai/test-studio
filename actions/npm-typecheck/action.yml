@@ -1,0 +1,11 @@
+name: npm-typecheck
+description: Run tsc --noEmit of the project's own config and report one JUnit case per checked file.
+outputs:
+  junit:
+    description: Path of the JUnit report, relative to the job's work directory.
+    value: npm-typecheck.junit.xml
+runs:
+  using: composite
+  steps:
+    - run: npm-typecheck
+      shell: saphan-proc

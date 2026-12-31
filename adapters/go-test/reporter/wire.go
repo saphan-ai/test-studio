@@ -36,11 +36,21 @@ type openRequest struct {
 	Mocks   []string `json:"mocks,omitempty"`
 }
 
+// mockEndpoint is one mock's address: these two fields are all a test is told of it, so nothing
+// else the answer holds beside them reaches a test's environment.
+type mockEndpoint struct {
+	Protocol string `json:"protocol"`
+	URL      string `json:"url"`
+}
+
 type openedRun struct {
 	TestRunID     string `json:"test_run_id"`
 	RunID         string `json:"run_id"`
 	Credential    string `json:"credential"`
 	RunCredential string `json:"run_credential,omitempty"`
+	MocksCoreURL  string `json:"mocks_core_url"`
+
+	Endpoints map[string]mockEndpoint `json:"endpoints"`
 }
 
 type startStepRequest struct {

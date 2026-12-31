@@ -475,17 +475,29 @@ func TestNoStrangerHosts(t *testing.T) {
 var shaRe = regexp.MustCompile("`([0-9a-f]{7})`")
 
 // TestSecurityCommitsExist requires every commit SECURITY.md cites (a seven-hex span in backticks)
-// to be a commit of this repository.
+// to be a commit of this repository. A published copy holds one commit per release and so none of the
+// cited ones: there the test skips. With at least one of them present, all must be.
 func TestSecurityCommitsExist(t *testing.T) {
 	doc := readDoc(t, "SECURITY.md")
 	ms := shaRe.FindAllStringSubmatch(doc, -1)
 	if len(ms) == 0 {
 		t.Fatalf("SECURITY.md cites no commit: each weakness found and fixed names the commit that fixed it, as a seven-character hash in backticks")
 	}
+	// without a working repository every lookup fails, which must not read as a published copy
+	if out, err := exec.Command("git", "-C", repoRoot(t), "rev-parse", "--verify", "HEAD").CombinedOutput(); err != nil {
+		t.Fatalf("git cannot read this repository, so the cited commits cannot be looked up: %s", strings.TrimSpace(string(out)))
+	}
+	var missing []string
 	for _, m := range ms {
 		out, err := exec.Command("git", "-C", repoRoot(t), "cat-file", "-t", m[1]+"^{commit}").CombinedOutput()
 		if err != nil {
-			t.Errorf("SECURITY.md cites the commit %s, which this repository does not hold: %s", m[1], strings.TrimSpace(string(out)))
+			missing = append(missing, "SECURITY.md cites the commit "+m[1]+", which this repository does not hold: "+strings.TrimSpace(string(out)))
 		}
+	}
+	if len(missing) == len(ms) {
+		t.Skip("this is a published copy: it holds none of the commits SECURITY.md cites, which are in the development history")
+	}
+	for _, m := range missing {
+		t.Error(m)
 	}
 }

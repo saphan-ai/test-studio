@@ -1,0 +1,12 @@
+schema: tool-invocation/v1
+id: npm-typecheck
+ecosystem: node
+version: "1.0.0"
+pin: {asset: npm-typecheck, sha256: "7a5722289a6c5ce87525c72e06ee86374b219d71245f5955cbc081928951f2b9"}
+licence_class: osi
+command: [npm-typecheck]
+inputs: ["."]
+egress: none
+exit_map: {0: clean, 1: findings, default: tool-error}
+output: {format: junit-xml, path: npm-typecheck.junit.xml}
+fixture: {repo: npm-checks, expect: clean}

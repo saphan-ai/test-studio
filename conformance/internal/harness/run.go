@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -31,6 +32,9 @@ const DefaultTimeout = 120 * time.Second
 // it differs from any name an adapter would pick by itself, so an adapter that ignores the variable is seen.
 const DefaultLaunchProject = "conformance-launch-project"
 
+// MockEndpointsImportRefusal is why mock-endpoints-handed-on cannot be asked for under the import profile.
+const MockEndpointsImportRefusal = "--mock-endpoints was refused with --profile import, because an import adapter's tests ran before the run was opened, so none could be handed its mocks' addresses"
+
 // Config is one run of the suite.
 type Config struct {
 	Command  []string
@@ -45,6 +49,9 @@ type Config struct {
 	// LaunchProject, when not empty, is put in the adapter's environment as TESTS_PROJECT, and
 	// run-opened then requires the adapter to send it as the project (specification section 4).
 	LaunchProject string
+	// MockEndpoints adds the check mock-endpoints-handed-on and puts an inherited TESTS_MOCK_ENDPOINTS
+	// in the adapter's environment (specification section 4). Refused under the import profile.
+	MockEndpoints bool
 }
 
 // Report is the outcome of a run.
@@ -63,6 +70,9 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 	if cfg.Profile != "" && cfg.Profile != checks.ProfileLive && cfg.Profile != checks.ProfileImport {
 		return Report{Exit: ExitUsage}, fmt.Errorf("--profile is %q; it must be %s or %s", cfg.Profile, checks.ProfileLive, checks.ProfileImport)
+	}
+	if cfg.MockEndpoints && cfg.Profile == checks.ProfileImport {
+		return Report{Exit: ExitUsage}, errors.New(MockEndpointsImportRefusal)
 	}
 	val, err := schemas.Load(cfg.SpecDir)
 	if err != nil {
@@ -100,6 +110,13 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.LaunchProject != "" {
 		env = append(env, proto.EnvProject+"="+cfg.LaunchProject)
 	}
+	if cfg.MockEndpoints {
+		inherited, err := json.Marshal(map[string]proto.Endpoint{"sample-http": {Protocol: "http", URL: worldURL + checks.InheritedMockPath}})
+		if err != nil {
+			return Report{Exit: ExitUsage}, err
+		}
+		env = append(env, proto.EnvMockEndpoints+"="+string(inherited))
+	}
 	legRun, legToken := stack.LegEnv()
 	if cfg.Mode == stubs.ModeLeg {
 		env = append(env, proto.EnvLegRunID+"="+legRun, proto.EnvLegToken+"="+legToken, proto.EnvMocksURL+"="+mocksURL)
@@ -124,7 +141,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		resultRaw = b
 	}
 	input := checks.Input{
-		Calls: calls, Mode: cfg.Mode, Profile: cfg.Profile, Items: cfg.Items, LaunchProject: cfg.LaunchProject, LegRunID: legRun, LegToken: legToken,
+		Calls: calls, Mode: cfg.Mode, Profile: cfg.Profile, Items: cfg.Items, LaunchProject: cfg.LaunchProject, MockEndpoints: cfg.MockEndpoints, LegRunID: legRun, LegToken: legToken,
 		Served: stack.Served(), Stdout: out.Stdout, Stderr: out.Stderr, ResultRaw: resultRaw, Validator: val,
 	}
 	rep := render(cfg, out, calls, checks.All(input))

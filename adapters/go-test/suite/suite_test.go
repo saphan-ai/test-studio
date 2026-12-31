@@ -21,7 +21,7 @@ const requireSocketsEnv = "TESTS_CONFORMANCE_REQUIRE_SOCKETS"
 var allPassed = regexp.MustCompile(`SUMMARY ([1-9][0-9]*) checks, ([1-9][0-9]*) passed, 0 failed`)
 
 // sampleItems is the number of test items in testdata/sample.
-const sampleItems = "4"
+const sampleItems = "5"
 
 func needLoopback(t *testing.T) {
 	t.Helper()
@@ -56,7 +56,8 @@ func TestConformanceSuiteAcceptsTheAdapter(t *testing.T) {
 	build(t, moduleDir, adapter, "./cmd/tests-go-test")
 	for _, mode := range []string{"standalone", "leg"} {
 		t.Run(mode, func(t *testing.T) {
-			cmd := exec.Command(runner, "--items", sampleItems, "--mode", mode, "--spec-dir", filepath.Join(root, "spec"), "--", adapter, "./testdata/sample")
+			cmd := exec.Command(runner, "--items", sampleItems, "--mode", mode, "--spec-dir", filepath.Join(root, "spec"), "--mock-endpoints", "--",
+				adapter, "-scenarios", "testdata/sample/mock-scenarios.json", "-mock", "sample-http", "./testdata/sample")
 			cmd.Dir = moduleDir
 			out, err := cmd.CombinedOutput()
 			t.Logf("%s", out)
@@ -64,8 +65,8 @@ func TestConformanceSuiteAcceptsTheAdapter(t *testing.T) {
 				t.Fatalf("tests-conformance --mode %s: %v", mode, err)
 			}
 			m := allPassed.FindStringSubmatch(string(out))
-			if strings.Contains(string(out), "FAIL ") || m == nil || m[1] != m[2] {
-				t.Errorf("not every check passed in %s mode", mode)
+			if strings.Contains(string(out), "FAIL ") || m == nil || m[1] != m[2] || m[1] != "16" {
+				t.Errorf("not every one of the 16 checks passed in %s mode", mode)
 			}
 		})
 	}

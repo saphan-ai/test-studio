@@ -15,8 +15,9 @@ const packageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const repoRoot = path.resolve(packageDir, '..', '..');
 const requireSockets = process.env.TESTS_CONFORMANCE_REQUIRE_SOCKETS !== undefined;
 /** Number of test items in testdata/sample. */
-const SAMPLE_ITEMS = '4';
-const allPassed = /SUMMARY ([1-9][0-9]*) checks, ([1-9][0-9]*) passed, 0 failed/;
+const SAMPLE_ITEMS = '5';
+/** The suite's checks with --mock-endpoints: all of them are required, in both modes. */
+const allPassed = /SUMMARY 16 checks, 16 passed, 0 failed/;
 
 function loopbackAllowed(): Promise<boolean> {
   return new Promise((resolve) => {
@@ -45,15 +46,14 @@ for (const mode of ['standalone', 'leg']) {
       const playwright = path.join(packageDir, 'node_modules', '.bin', 'playwright');
       const run = spawnSync(
         runner,
-        ['--items', SAMPLE_ITEMS, '--mode', mode, '--spec-dir', path.join(repoRoot, 'spec'), '--',
+        ['--items', SAMPLE_ITEMS, '--mode', mode, '--mock-endpoints', '--spec-dir',path.join(repoRoot, 'spec'), '--',
           playwright, 'test', '--config', 'testdata/sample/playwright.config.ts'],
         { cwd: packageDir, encoding: 'utf8' },
       );
       const out = `${run.stdout}${run.stderr}`;
       t.diagnostic(out);
       assert.equal(run.status, 0, `tests-conformance --mode ${mode} exited ${run.status}:\n${out}`);
-      const summary = allPassed.exec(out);
-      assert.ok(summary !== null && summary[1] === summary[2] && !out.includes('FAIL '), `not every check passed in ${mode} mode:\n${out}`);
+      assert.ok(allPassed.test(out) && !out.includes('FAIL '), `not every check passed in ${mode} mode:\n${out}`);
     } finally {
       rmSync(bin, { recursive: true, force: true });
     }

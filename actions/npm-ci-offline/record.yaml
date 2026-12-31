@@ -1,0 +1,12 @@
+schema: tool-invocation/v1
+id: npm-ci-offline
+ecosystem: node
+version: "1.0.0"
+pin: {asset: npm-ci-offline, sha256: "39fcd38b470b9f562c433d7393fdd3729419a2d275a355b6a631cca0e46094ca"}
+licence_class: osi
+command: [npm-ci-offline]
+inputs: ["."]
+egress: none
+exit_map: {0: clean, 1: findings, default: tool-error}
+output: {format: junit-xml, path: npm-ci-offline.junit.xml}
+fixture: {repo: npm-checks, expect: clean}

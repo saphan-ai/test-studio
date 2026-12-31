@@ -43,3 +43,21 @@ func TestSplitNamesDropsEmptyEntries(t *testing.T) {
 		t.Fatalf("an empty list gave %q", got)
 	}
 }
+
+func TestVersionFlagExitsZeroWithoutASpecDirectory(t *testing.T) {
+	if got := run([]string{"--version"}); got != harness.ExitPass {
+		t.Fatalf("run(--version) exited %d; want %d", got, harness.ExitPass)
+	}
+}
+
+func TestVersionLineCarriesTheStampedValues(t *testing.T) {
+	if got, want := versionLine(), "tests-conformance dev (unknown)"; got != want {
+		t.Fatalf("default: got %q, want %q", got, want)
+	}
+	oldV, oldC := version, commit
+	t.Cleanup(func() { version, commit = oldV, oldC })
+	version, commit = "1.2.3", "abc1234"
+	if got, want := versionLine(), "tests-conformance 1.2.3 (abc1234)"; got != want {
+		t.Fatalf("stamped: got %q, want %q", got, want)
+	}
+}

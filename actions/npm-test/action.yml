@@ -1,0 +1,11 @@
+name: npm-test
+description: Run the project's test script and turn its reporter result into one JUnit case.
+outputs:
+  junit:
+    description: Path of the JUnit report, relative to the job's work directory.
+    value: npm-test.junit.xml
+runs:
+  using: composite
+  steps:
+    - run: npm-test
+      shell: saphan-proc

@@ -56,7 +56,7 @@ func TestEachRecordIsAValidToolInvocationAndAgreesWithItsAction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"go-build", "go-vet"} {
+	for _, id := range []string{"go-build", "go-vet", "go-test-diff"} {
 		t.Run(id, func(t *testing.T) {
 			t.Parallel()
 			rec, doc := loadRecord(t, id)
@@ -130,7 +130,7 @@ func TestRecordPinsTheRunnerBinary(t *testing.T) {
 	if here != strings.TrimSpace(string(pinned)) {
 		t.Skipf("the digests were taken with %q and this is %q; a digest is only comparable on the same toolchain and platform (no CI job covers the pinned one yet)", strings.TrimSpace(string(pinned)), here)
 	}
-	for _, id := range []string{"go-build", "go-vet"} {
+	for _, id := range []string{"go-build", "go-vet", "go-test-diff"} {
 		t.Run(id, func(t *testing.T) {
 			rec, _ := loadRecord(t, id)
 			bin := filepath.Join(t.TempDir(), id)

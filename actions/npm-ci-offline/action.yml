@@ -1,0 +1,11 @@
+name: npm-ci-offline
+description: Install from the lockfile with the network off and report one JUnit case.
+outputs:
+  junit:
+    description: Path of the JUnit report, relative to the job's work directory.
+    value: npm-ci-offline.junit.xml
+runs:
+  using: composite
+  steps:
+    - run: npm-ci-offline
+      shell: saphan-proc

@@ -59,6 +59,34 @@ Playwright's own output is unchanged: the reporter prints nothing to the termina
 evidence line (below) and its own error lines, and Playwright keeps showing its usual terminal
 output beside it. Name a terminal reporter such as `list` yourself if you want a particular one.
 
+### Where your mocks listen
+
+Name the mocks your tests need in the option `mocks`:
+
+```ts
+reporter: [['/path/to/adapters/playwright/dist/index.js', { mocks: ['sample-http'] }]],
+```
+
+In a standalone run that asked for mocks, every test finds `TESTS_MOCK_ENDPOINTS` in its
+environment from its first line, in every worker and every Playwright project: one JSON object,
+mock name → `{"protocol", "url"}`, as the core answered it, those two fields only.
+
+```ts
+import { test, expect } from '@playwright/test';
+
+test('calls its mock', async ({ request }) => {
+  const value = process.env['TESTS_MOCK_ENDPOINTS'];
+  test.skip(value === undefined, 'this run has no mock of its own');
+  const mocks = JSON.parse(value ?? '') as Record<string, { protocol: string; url: string }>;
+  const response = await request.get(mocks['sample-http']!.url);
+  expect(response.ok()).toBe(true);
+});
+```
+
+Inside a leg, in a run without mocks, and when the run could not be opened, the variable is not
+there. A `TESTS_MOCK_ENDPOINTS` that Playwright itself inherited is removed, so a test never sees
+another run's addresses.
+
 ### The environment it reads
 
 | variable | meaning |
@@ -90,7 +118,7 @@ speaks (`v1`), when the core refuses to open or attach the test run (a missing o
 credential prints the one line that names the core's refusal, and no second line), when it refuses
 to close it,
 and when any call during the run was refused or failed (the line says how many). The tests still
-run in these cases: a reporter cannot stop Playwright before it starts them.
+run in these cases: a reporter does not stop Playwright from starting them.
 
 ## What it reports
 
@@ -163,7 +191,8 @@ test('lists orders', async ({ request }, testInfo) => {
 ## Checking it against the conformance suite
 
 The sample project the suite runs it over is [`testdata/sample`](testdata/sample): a passing, a
-failing and a skipped test, and one whose fixture fails before its body runs (4 items). It needs
+failing and a skipped test, one whose fixture fails before its body runs, and one that calls its
+mock at the address in `TESTS_MOCK_ENDPOINTS`, skipped in a run that has none (5 items). It needs
 no browser. The suite starts its stubs on loopback, so this needs a host that allows listening on
 `127.0.0.1`, and the Go toolchain to build the suite. From the repository root:
 
@@ -172,8 +201,8 @@ go -C conformance build -o /tmp/tests-conformance ./cmd/tests-conformance
 npm --prefix adapters/playwright install
 npm --prefix adapters/playwright run build
 cd adapters/playwright
-/tmp/tests-conformance --items 4 --mode standalone -- node_modules/.bin/playwright test --config testdata/sample/playwright.config.ts
-/tmp/tests-conformance --items 4 --mode leg        -- node_modules/.bin/playwright test --config testdata/sample/playwright.config.ts
+/tmp/tests-conformance --items 5 --mode standalone --mock-endpoints -- node_modules/.bin/playwright test --config testdata/sample/playwright.config.ts
+/tmp/tests-conformance --items 5 --mode leg        --mock-endpoints -- node_modules/.bin/playwright test --config testdata/sample/playwright.config.ts
 ```
 
 Both must exit 0 with every check `PASS`. `npm --prefix adapters/playwright test` builds the
@@ -193,6 +222,14 @@ set. `npm --prefix adapters/playwright run lint` and `run typecheck` are the oth
   the run and the first `step.started` event.
 - **One test run per Playwright process.** With `--shard`, each shard is its own run of the core.
 - **A core that is down does not stop the tests.** They run, and the run exits non-zero.
+- **With `mocks`, the start of a standalone run waits for the core.** The addresses must be in the
+  environment before Playwright starts its workers, so the run is opened while Playwright waits:
+  at most 187 s (two requests, each with its retries, plus 5 s), after which the tests run without
+  the variable and the run exits non-zero. Playwright does nothing else during that wait. The
+  opening uses the network settings of the environment, a proxy named there included; settings made
+  by code in the Playwright configuration, such as a dispatcher, do not reach it.
+- **A `globalSetup` file does not see `TESTS_MOCK_ENDPOINTS`.** Playwright runs it before the
+  reporter opens the run; read the variable in a test or a fixture.
 - **An error outside any test** (a spec file that cannot load, a failing `globalSetup` or
   `globalTeardown`) is reported as one extra step, `playwright > errors outside any test`, with
   result `error` and Playwright's error text. It counts as one item in the run result's tally, and

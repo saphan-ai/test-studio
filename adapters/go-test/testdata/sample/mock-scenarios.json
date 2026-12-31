@@ -1,0 +1,6 @@
+{
+  "scenarios": [
+    { "test": "github.com/saphan-ai/test-studio/adapters/go-test/testdata/sample.TestCallsSystemUnderTest",
+      "scenario": { "mock": "sample-http", "settings": { "delay_ms": 5 } } }
+  ]
+}

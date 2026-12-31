@@ -1,10 +1,14 @@
 // The reporter, run by Playwright itself over small projects against an in-process core.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, describe, test } from 'node:test';
-import { LEG_TOKEN, startFakeCore, type FakeCore, type RecordedStep } from './fakecore.ts';
+import { LEG_TOKEN, startFakeCore, type FakeCore, type OpenAnswer, type RecordedStep } from './fakecore.ts';
 
 const packageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const playwright = path.join(packageDir, 'node_modules', '.bin', 'playwright');
@@ -341,6 +345,222 @@ describe('a core that cannot be used', () => {
       assert.notEqual(run.code, 0);
       assert.match(run.stderr, /serves spec versions \[v2\] and this reporter speaks v1/u);
       assert.equal(core.steps.size, 0, 'nothing may be started on a core that was refused');
+    } finally {
+      await core.close();
+    }
+  });
+});
+
+describe('where the mocks of a run listen', () => {
+  const one = { 'sample-http': { protocol: 'http', url: 'http://127.0.0.1:41001' } };
+  const two = { ...one, 'sample-smtp': { protocol: 'smtp', url: 'smtp://127.0.0.1:41002' } };
+  const inherited = '{"sample-http":{"protocol":"http","url":"http://another-run.invalid"}}';
+  const leg = { MOCKS_RUN_ID: 'run-fake0001', MOCKS_RUN_TOKEN: LEG_TOKEN };
+
+  interface Seen {
+    project: string;
+    title: string;
+    workerIndex: number;
+    value: string | null;
+  }
+
+  type MocksRun = Run & { seen: Seen[] };
+
+  /** Runs the fixture and returns the run with what each of its tests found in its environment. */
+  async function runMocks(env: Record<string, string>): Promise<MocksRun> {
+    const dir = mkdtempSync(path.join(tmpdir(), 'mocks-fixture-'));
+    const out = path.join(dir, 'seen.jsonl');
+    try {
+      const run = await runFixture('mocks', { FIXTURE_OUT: out, ...env });
+      const lines = existsSync(out) ? readFileSync(out, 'utf8').trim().split('\n') : [];
+      return { ...run, seen: lines.map((l) => JSON.parse(l) as Seen) };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  async function against(open: OpenAnswer, env: Record<string, string>): Promise<MocksRun & { core: FakeCore }> {
+    const core = await startFakeCore(['v1'], open);
+    try {
+      return { ...(await runMocks({ TESTS_CORE_URL: core.url, ...env })), core };
+    } finally {
+      await core.close();
+    }
+  }
+
+  /** Every test of both projects ran, and each found the variable absent. */
+  function assertAbsent(run: MocksRun): void {
+    assert.deepEqual(run.seen.map((s) => s.value), [null, null, null, null], `${run.stdout}${run.stderr}`);
+  }
+
+  for (const endpoints of [one, two]) {
+    const mocks = Object.keys(endpoints);
+    test(`every test of a standalone run finds ${mocks.length} mock(s), also in a replacing worker`, async () => {
+      const run = await against({ endpoints }, { FIXTURE_MOCKS: mocks.join(','), FIXTURE_FAIL: '1', TESTS_MOCK_ENDPOINTS: inherited });
+      assert.equal(run.seen.length, 4, `${run.stdout}${run.stderr}`);
+      for (const s of run.seen) assert.deepEqual(JSON.parse(s.value ?? 'null'), endpoints, `${s.project} ${s.title}`);
+      assert.deepEqual([...new Set(run.seen.map((s) => s.project))].sort(), ['one', 'two']);
+      assert.ok(new Set(run.seen.map((s) => s.workerIndex)).size > 2, 'a failed test must have replaced a worker');
+      assert.deepEqual(run.core.opened.map((o) => o.mocks), [mocks], 'the run is opened exactly once');
+    });
+  }
+
+  test('the value carries protocol and url and nothing else', async () => {
+    const secret = 'mock-token-4f1c9a77';
+    const endpoints = { 'sample-http': { ...one['sample-http'], token: secret, note: { key: secret } } };
+    const run = await against({ endpoints }, { FIXTURE_MOCKS: 'sample-http' });
+    assert.equal(run.code, 0, `${run.stdout}${run.stderr}`);
+    assert.equal(run.seen.length, 4);
+    for (const s of run.seen) {
+      assert.ok(!(s.value ?? '').includes(secret), s.value ?? '');
+      assert.deepEqual(JSON.parse(s.value ?? 'null'), one);
+    }
+  });
+
+  test('an answer that names no mock leaves the variable absent', async () => {
+    const run = await against({ endpoints: {} }, { FIXTURE_MOCKS: 'sample-http', TESTS_MOCK_ENDPOINTS: inherited });
+    assert.equal(run.code, 0, `${run.stdout}${run.stderr}`);
+    assertAbsent(run);
+  });
+
+  test('a run without mocks has no variable, not even an inherited one', async () => {
+    const run = await against({ endpoints: one }, { TESTS_MOCK_ENDPOINTS: inherited });
+    assert.equal(run.code, 0, `${run.stdout}${run.stderr}`);
+    assertAbsent(run);
+  });
+
+  test('a leg has no variable, whatever its answer and its environment name', async () => {
+    const run = await against({ endpoints: one }, { ...leg, FIXTURE_MOCKS: 'sample-http', TESTS_MOCK_ENDPOINTS: inherited });
+    assert.equal(run.code, 0, `${run.stdout}${run.stderr}`);
+    assertAbsent(run);
+  });
+
+  // Node 22.21, 24 and later read a proxy from the environment; the flag of the same switch says so.
+  const noEnvProxy = process.allowedNodeEnvironmentFlags.has('--use-env-proxy') ? false : 'this Node has no NODE_USE_ENV_PROXY, so it cannot reach a core through a proxy';
+
+  /**
+   * Runs the fixture against a core that only a proxy can reach: its name never resolves. Returns
+   * the run with the calls the proxy passed on to the core.
+   */
+  async function throughProxy(env: Record<string, string>): Promise<MocksRun & { core: FakeCore; passedOn: string[] }> {
+    const core = await startFakeCore(['v1'], { endpoints: one });
+    const corePort = Number(new URL(core.url).port);
+    const passedOn: string[] = [];
+    // A request arrives with an absolute address, or in a CONNECT tunnel with a path: both are served.
+    const proxy = http.createServer((req, res) => {
+      const { pathname, search } = new URL(req.url ?? '/', 'http://core.invalid');
+      passedOn.push(`${req.method} ${pathname}`);
+      const onward = http.request({ host: '127.0.0.1', port: corePort, method: req.method, path: `${pathname}${search}`, headers: req.headers }, (answer) => {
+        res.writeHead(answer.statusCode ?? 502, answer.headers);
+        answer.pipe(res);
+      });
+      onward.on('error', () => res.destroy());
+      req.pipe(onward);
+    });
+    proxy.on('connect', (_req, socket) => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      proxy.emit('connection', socket);
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const address = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    try {
+      const run = await runMocks({ TESTS_CORE_URL: 'http://core.invalid', NODE_USE_ENV_PROXY: '1', HTTP_PROXY: address, ...env });
+      return { ...run, core, passedOn };
+    } finally {
+      proxy.closeAllConnections();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      await core.close();
+    }
+  }
+
+  test('a run with mocks opens through the proxy of its environment, and its tests see the addresses', { skip: noEnvProxy }, async () => {
+    const run = await throughProxy({ FIXTURE_MOCKS: 'sample-http' });
+    assert.equal(run.code, 0, `${run.stdout}${run.stderr}`);
+    assert.equal(run.seen.length, 4, `${run.stdout}${run.stderr}`);
+    for (const s of run.seen) assert.deepEqual(JSON.parse(s.value ?? 'null'), one, `${s.project} ${s.title}`);
+    assert.deepEqual(run.passedOn.slice(0, 2), ['GET /v1/spec', 'POST /v1/test-runs']);
+    assert.deepEqual(run.core.opened.map((o) => o.mocks), [['sample-http']]);
+  });
+
+  test('a run without mocks opens through the proxy of its environment', { skip: noEnvProxy }, async () => {
+    const run = await throughProxy({});
+    assert.equal(run.code, 0, `${run.stdout}${run.stderr}`);
+    assertAbsent(run);
+    assert.deepEqual(run.passedOn.slice(0, 2), ['GET /v1/spec', 'POST /v1/test-runs']);
+  });
+
+  const reporterLines = (run: Run): string[] => run.stderr.split(/[\n\u2028]/u).filter((l) => l.startsWith('tests-playwright-reporter:'));
+
+  const token = 'ttr_shaped-extra-value-456';
+  const good = one['sample-http'];
+  for (const [title, endpoints, named] of [
+    ['an entry that is null', { a: null }, 'a'],
+    ['an entry without url', { a: { protocol: 'http' } }, 'a'],
+    ['an entry with an empty url', { a: { protocol: 'http', url: '' } }, 'a'],
+    ['an entry without protocol', { a: { url: good.url } }, 'a'],
+    ['an entry whose url is a number', { a: { protocol: 'http', url: 7 } }, 'a'],
+    ['an entry that is a string', { a: good.url }, 'a'],
+    ['an entry that is a list', { a: [good] }, 'a'],
+    ['one good mock beside a bad one', { a: good, b: { protocol: 'grpc' } }, 'b'],
+    ['a mock name that holds line breaks', { 'bad\nmock\u2028name': null }, 'bad\nmock\u2028name'],
+    ['an entry that holds a token', { a: { protocol: 'http', token } }, 'a'],
+    ['endpoints that is a string', 'no', '0'],
+    ['endpoints that is a list', [good], '0'],
+  ] as Array<[string, unknown, string]>) {
+    test(`with mocks and ${title} the opening fails in one line and the tests run without the variable`, async () => {
+      const run = await against({ endpoints: endpoints as Record<string, unknown> }, { FIXTURE_MOCKS: 'a', TESTS_MOCK_ENDPOINTS: inherited });
+      assert.notEqual(run.code, 0, `${run.stdout}${run.stderr}`);
+      assertAbsent(run);
+      const lines = reporterLines(run);
+      assert.equal(lines.length, 1, run.stderr);
+      const quoted = JSON.stringify(named).replaceAll('\u2028', '\\u2028');
+      assert.ok(lines[0]?.includes(`no usable address for the mock ${quoted}`), run.stderr);
+      assert.ok(lines[0]?.includes('NEXT — '), run.stderr);
+      for (const value of [token, good.url]) assert.ok(!`${run.stdout}${run.stderr}`.includes(value), run.stderr);
+      assert.deepEqual(run.core.auth.map((a) => a.path), ['/v1/spec', '/v1/test-runs']);
+    });
+  }
+
+  test('a leg whose answer holds a null entry goes on', async () => {
+    const run = await against({ endpoints: { a: null } }, { ...leg, FIXTURE_MOCKS: 'a' });
+    assert.equal(run.code, 0, `${run.stdout}${run.stderr}`);
+    assertAbsent(run);
+    assert.equal(run.core.closed.length, 1);
+  });
+
+  /** The same failure through the queue (no mocks) and before the first worker (mocks): one line, one exit code. */
+  async function assertSameFailure(url: string, line: RegExp): Promise<void> {
+    const queued = await runMocks({ TESTS_CORE_URL: url });
+    const early = await runMocks({ TESTS_CORE_URL: url, FIXTURE_MOCKS: 'sample-http', TESTS_MOCK_ENDPOINTS: inherited });
+    assert.equal(reporterLines(early).length, 1, early.stderr);
+    assert.match(reporterLines(early)[0] ?? '', line);
+    assert.deepEqual(reporterLines(early), reporterLines(queued));
+    assert.notEqual(early.code, 0);
+    assert.equal(early.code, queued.code);
+    assertAbsent(early);
+  }
+
+  test('a refused open prints the same one line as without mocks', async () => {
+    const core = await startFakeCore(['v1'], { refuse: 'run-open-not-allowed' });
+    try {
+      await assertSameFailure(core.url, /refused \[run-open-not-allowed\]: the open is refused$/u);
+      assert.equal(core.opened.length, 2, 'one open for each of the two runs');
+    } finally {
+      await core.close();
+    }
+  });
+
+  test('a core nobody listens for prints one line, and the tests still run', async () => {
+    const core = await startFakeCore();
+    await core.close();
+    await assertSameFailure(core.url, /GET \/v1\/spec could not be read/u);
+  });
+
+  test('a core of another version is refused by the same line', async () => {
+    const core = await startFakeCore(['v2']);
+    try {
+      await assertSameFailure(core.url, /serves spec versions \[v2\] and this reporter speaks v1/u);
+      assert.equal(core.opened.length, 0, 'nothing is opened on a core that was refused');
     } finally {
       await core.close();
     }

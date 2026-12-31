@@ -22,9 +22,11 @@ const (
 	exitBreach = 1
 	exitUsage  = 2
 
-	usageLine   = "usage: qa-normalize --tool k6 --input <summary.json> --tool-version <v> [--open-model] [--budgets <yaml>] [--fault <description>] --out <result.json>"
-	remarkLine  = "remark: percentiles are from k6's summary; they are coordinated-omission-safe only for an open-model run."
-	refusedLine = "REFUSED latency budgets need an open-model run (k6 arrival-rate executor); pass --open-model only when the run used one"
+	usageLine         = "usage: qa-normalize --tool k6 --input <summary.json> --tool-version <v> [--open-model] [--budgets <yaml>] [--fault <description>] [--cpu-profile-top <file> --process <name> --max-rss-bytes <n>] --out <result.json>"
+	remarkLine        = "remark: percentiles are from k6's summary; they are coordinated-omission-safe only for an open-model run."
+	processRemarkLine = "remark: CPU seconds come from samples of the profiled window, not from the whole life of the process; the memory figure was declared by the caller."
+	refusedLine       = "REFUSED latency budgets need an open-model run (k6 arrival-rate executor); pass --open-model only when the run used one"
+	processBudgetKey  = "qa.budget.process_cpu_seconds_max"
 )
 
 // budgetCfg lists the configured budgets in the order they are reported:
@@ -39,16 +41,20 @@ var budgetCfg = []struct {
 	{key: "qa.budget.latency_p95_ms", limit: 300, latency: true},
 	{key: "qa.budget.error_rate", limit: 0.01},
 	{key: "qa.budget.throughput_min_rps", limit: 0},
+	{key: "qa.budget.process_cpu_seconds_max", limit: 0},
 }
 
 type options struct {
-	tool        string
-	input       string
-	toolVersion string
-	openModel   bool
-	budgets     string
-	fault       string
-	out         string
+	tool          string
+	input         string
+	toolVersion   string
+	openModel     bool
+	budgets       string
+	fault         string
+	out           string
+	cpuProfileTop string
+	process       string
+	maxRSSBytes   string
 }
 
 type budgetLimit struct {
@@ -59,13 +65,20 @@ type budgetLimit struct {
 }
 
 type result struct {
-	Schema  string      `json:"schema"`
-	Tool    toolRef     `json:"tool"`
-	Kind    string      `json:"kind"`
-	Load    loadBlock   `json:"load"`
-	Fault   *faultBlock `json:"fault,omitempty"`
-	Budgets []budgetOut `json:"budgets"`
-	Verdict string      `json:"verdict"`
+	Schema    string         `json:"schema"`
+	Tool      toolRef        `json:"tool"`
+	Kind      string         `json:"kind"`
+	Load      loadBlock      `json:"load"`
+	Fault     *faultBlock    `json:"fault,omitempty"`
+	Processes []processEntry `json:"processes,omitempty"`
+	Budgets   []budgetOut    `json:"budgets"`
+	Verdict   string         `json:"verdict"`
+}
+
+type processEntry struct {
+	Name        string  `json:"name"`
+	CPUSeconds  float64 `json:"cpu_seconds"`
+	MaxRSSBytes int64   `json:"max_rss_bytes"`
 }
 
 type toolRef struct {
@@ -111,35 +124,55 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout)) }
 func run(args []string, out io.Writer) int {
 	opts, err := parseArgs(args, out)
 	if err != nil {
-		return finish(out, err, true)
+		return finish(out, err, true, false)
 	}
+	profiled := opts.cpuProfileTop != ""
 
 	raw, err := os.ReadFile(opts.input)
 	if err != nil {
-		return finish(out, fmt.Errorf("cannot read %s: %w", opts.input, err), false)
+		return finish(out, fmt.Errorf("cannot read %s: %w", opts.input, err), false, profiled)
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	var summary any
 	if err := dec.Decode(&summary); err != nil {
-		return finish(out, fmt.Errorf("input %s is not JSON: %w", opts.input, err), false)
+		return finish(out, fmt.Errorf("input %s is not JSON: %w", opts.input, err), false, profiled)
 	}
 	if dec.More() {
-		return finish(out, fmt.Errorf("input %s: data follows the first JSON value", opts.input), false)
+		return finish(out, fmt.Errorf("input %s: data follows the first JSON value", opts.input), false, profiled)
 	}
 
 	limits, err := loadBudgets(opts.budgets)
 	if err != nil {
-		return finish(out, err, false)
+		return finish(out, err, false, profiled)
+	}
+
+	var cpuSeconds float64
+	var maxRSS int64
+	if profiled {
+		cpuSeconds, err = readCPUProfileTop(opts.cpuProfileTop)
+		if err != nil {
+			return finish(out, err, false, true)
+		}
+		maxRSS, err = strconv.ParseInt(opts.maxRSSBytes, 10, 64)
+		if err != nil {
+			return finish(out, fmt.Errorf("--max-rss-bytes %q is not an integer", opts.maxRSSBytes), true, true)
+		}
+		if maxRSS < 0 {
+			return finish(out, fmt.Errorf("--max-rss-bytes %d is negative", maxRSS), true, true)
+		}
 	}
 
 	p50, p95, p99, requests, rate, failed, err := measure(summary)
 	if err != nil {
-		return finish(out, err, false)
+		return finish(out, err, false, profiled)
 	}
 
 	for _, b := range limits {
 		if b.latency && b.judged && !opts.openModel {
-			return finish(out, errors.New(refusedLine), false)
+			return finish(out, errors.New(refusedLine), false, profiled)
+		}
+		if b.key == processBudgetKey && b.judged && !profiled {
+			return finish(out, fmt.Errorf("REFUSED %s is above 0 but no CPU profile was given", processBudgetKey), false, false)
 		}
 	}
 
@@ -162,6 +195,12 @@ func run(args []string, out io.Writer) int {
 		case "qa.budget.throughput_min_rps":
 			actual = rate
 			breached = b.judged && actual < b.limit
+		case processBudgetKey:
+			if !profiled {
+				continue
+			}
+			actual = cpuSeconds
+			breached = b.judged && actual > b.limit
 		}
 		if breached {
 			anyBreached = true
@@ -200,31 +239,45 @@ func run(args []string, out io.Writer) int {
 			Pass:        !anyBreached,
 		}
 	}
+	if profiled {
+		res.Processes = []processEntry{{
+			Name:        opts.process,
+			CPUSeconds:  cpuSeconds,
+			MaxRSSBytes: maxRSS,
+		}}
+	}
 	data, err := json.MarshalIndent(res, "", "  ")
 	if err != nil {
-		return finish(out, fmt.Errorf("cannot marshal result: %w", err), false)
+		return finish(out, fmt.Errorf("cannot marshal result: %w", err), false, profiled)
 	}
 	data = append(data, '\n')
 	if err := os.WriteFile(opts.out, data, 0o644); err != nil {
-		return finish(out, fmt.Errorf("cannot write %s: %w", opts.out, err), false)
+		return finish(out, fmt.Errorf("cannot write %s: %w", opts.out, err), false, profiled)
 	}
 
-	fmt.Fprintln(out, remarkLine)
+	printRemarks(out, profiled)
 	if verdict == "breach" {
 		return exitBreach
 	}
 	return exitOK
 }
 
-func finish(out io.Writer, err error, printUsage bool) int {
+func finish(out io.Writer, err error, printUsage bool, profiled bool) int {
 	if printUsage {
 		fmt.Fprintln(out, usageLine)
 	}
 	if err != nil {
 		fmt.Fprintln(out, err.Error())
 	}
-	fmt.Fprintln(out, remarkLine)
+	printRemarks(out, profiled)
 	return exitUsage
+}
+
+func printRemarks(out io.Writer, profiled bool) {
+	if profiled {
+		fmt.Fprintln(out, processRemarkLine)
+	}
+	fmt.Fprintln(out, remarkLine)
 }
 
 func parseArgs(args []string, out io.Writer) (options, error) {
@@ -238,6 +291,9 @@ func parseArgs(args []string, out io.Writer) (options, error) {
 	fs.StringVar(&o.budgets, "budgets", "", "flat YAML budgets file overriding qa.budget.* defaults")
 	fs.StringVar(&o.fault, "fault", "", "fault description; makes the result kind fault")
 	fs.StringVar(&o.out, "out", "", "path to write the normalized result JSON")
+	fs.StringVar(&o.cpuProfileTop, "cpu-profile-top", "", "text printed by go tool pprof -top for a CPU profile")
+	fs.StringVar(&o.process, "process", "", "name of the process the CPU profile measured")
+	fs.StringVar(&o.maxRSSBytes, "max-rss-bytes", "", "peak RSS in bytes, declared by the caller")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -258,6 +314,34 @@ func parseArgs(args []string, out io.Writer) (options, error) {
 	}
 	if o.out == "" {
 		return o, errors.New("missing --out <result.json>")
+	}
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	need := []string{"cpu-profile-top", "process", "max-rss-bytes"}
+	n := 0
+	for _, name := range need {
+		if given[name] {
+			n++
+		}
+	}
+	if n > 0 && n < len(need) {
+		var missing []string
+		for _, name := range need {
+			if !given[name] {
+				missing = append(missing, "--"+name)
+			}
+		}
+		return o, fmt.Errorf("missing %s; --cpu-profile-top, --process and --max-rss-bytes are given together", strings.Join(missing, ", "))
+	}
+	// run reads an empty path as "no profile", so a given flag needs a value.
+	// An empty --max-rss-bytes is refused by run's integer parse.
+	if n == len(need) {
+		if o.cpuProfileTop == "" {
+			return o, errors.New("missing --cpu-profile-top <file>")
+		}
+		if o.process == "" {
+			return o, errors.New("missing --process <name>")
+		}
 	}
 	return o, nil
 }

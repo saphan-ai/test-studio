@@ -1,0 +1,12 @@
+schema: tool-invocation/v1
+id: npm-test
+ecosystem: node
+version: "1.0.0"
+pin: {asset: npm-test, sha256: "13db4ae791668590faf3dbcef4869cf31930eb26502901294a977e0ca872b41e"}
+licence_class: osi
+command: [npm-test]
+inputs: ["."]
+egress: none
+exit_map: {0: clean, 1: findings, default: tool-error}
+output: {format: junit-xml, path: npm-test.junit.xml}
+fixture: {repo: npm-checks, expect: clean}

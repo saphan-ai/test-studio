@@ -6,11 +6,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/saphan-ai/test-studio/conformance/internal/checks"
 	"github.com/saphan-ai/test-studio/conformance/internal/harness"
+	"github.com/saphan-ai/test-studio/conformance/internal/sampleadapter"
 	"github.com/saphan-ai/test-studio/conformance/internal/schemas"
 	"github.com/saphan-ai/test-studio/conformance/internal/stubs"
 )
@@ -141,5 +143,43 @@ func TestSocketRunnerExitCodes(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(v2.Lines, "\n"), "serves v1") {
 		t.Errorf("the v2 refusal does not name the supported versions: %v", v2.Lines)
+	}
+}
+
+// TestSocketMockEndpointsOverLoopback is the v1.4 check with a real executable: accepted in both
+// modes, and each of its two mutants red in its own.
+func TestSocketMockEndpointsOverLoopback(t *testing.T) {
+	needLoopback(t)
+	bin := buildSampleAdapter(t)
+	dir, err := schemas.FindSpecDir("", ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, mutant string
+		mode         stubs.Mode
+		red          []string
+	}{
+		{"standalone", "", stubs.ModeStandalone, nil},
+		{"leg", "", stubs.ModeLeg, nil},
+		{"not handed on", sampleadapter.MutantEndpointsNotHandedOn, stubs.ModeStandalone, []string{checks.IDMockEndpoints}},
+		{"inherited", sampleadapter.MutantEndpointsInherited, stubs.ModeLeg, []string{checks.IDMockEndpoints}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cmd := []string{bin, "--project", projectFile()}
+			if c.mutant != "" {
+				cmd = append(cmd, "--mutant", c.mutant)
+			}
+			rep, err := harness.Run(context.Background(), harness.Config{
+				Command: cmd, Mode: c.mode, Items: sampleItems, SpecDir: dir, MockEndpoints: true,
+				Hosts: &harness.LoopbackHosts{}, Launcher: harness.ExecLauncher{}, WorkDir: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := failedIDs(rep); len(rep.Results) != 16 || !slices.Equal(got, c.red) {
+				t.Fatalf("%d checks, red %v, want %v\n%s", len(rep.Results), got, c.red, strings.Join(rep.Lines, "\n"))
+			}
+		})
 	}
 }

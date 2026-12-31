@@ -87,6 +87,8 @@ type Stack struct {
 	mocksURL string
 	worldURL string
 
+	// mockSegment is one random segment of every mock's address, so no adapter or test can guess one.
+	mockSegment    string
 	runID, runCred string
 	tr             *testRun
 	mockEvents     []mockEvent
@@ -95,7 +97,7 @@ type Stack struct {
 
 // New builds a stack. In leg mode the stack starts with the leg's run already open.
 func New(mode Mode, val *schemas.Validator) *Stack {
-	s := &Stack{Mode: mode, Rec: &Recorder{}, val: val, served: []string{proto.SpecVersion}}
+	s := &Stack{Mode: mode, Rec: &Recorder{}, val: val, served: []string{proto.SpecVersion}, mockSegment: randHex(8)}
 	if mode == ModeLeg {
 		s.runID = "leg-conformance-" + randHex(4)
 		s.runCred = "leg_" + randHex(16)
@@ -272,7 +274,7 @@ func (s *Stack) newTestRun(w http.ResponseWriter, req proto.OpenRequest) *testRu
 func (s *Stack) endpoints(mocks []string) map[string]proto.Endpoint {
 	eps := map[string]proto.Endpoint{}
 	for _, m := range mocks {
-		eps[m] = proto.Endpoint{Protocol: "http", URL: s.worldURL + "/mock/" + m}
+		eps[m] = proto.Endpoint{Protocol: "http", URL: s.worldURL + "/mock/" + s.mockSegment + "/" + m}
 	}
 	return eps
 }

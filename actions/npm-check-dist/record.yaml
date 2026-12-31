@@ -1,0 +1,12 @@
+schema: tool-invocation/v1
+id: npm-check-dist
+ecosystem: node
+version: "1.0.0"
+pin: {asset: npm-check-dist, sha256: "886952eb527b1c64d1840f4945d37d0483ac08b15298b1bb77eb873e267d8243"}
+licence_class: osi
+command: [npm-check-dist]
+inputs: ["."]
+egress: none
+exit_map: {0: clean, 1: findings, default: tool-error}
+output: {format: junit-xml, path: npm-check-dist.junit.xml}
+fixture: {repo: npm-checks, expect: clean}

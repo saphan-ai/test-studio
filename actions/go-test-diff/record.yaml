@@ -1,0 +1,12 @@
+schema: tool-invocation/v1
+id: go-test-diff
+ecosystem: go
+version: "1.0.0"
+pin: {asset: go-test-diff, sha256: 876901ae10d84c1226a921533aa1ab43e64b0be7480efd63b7cf6240b6d8d2c4}
+licence_class: osi
+command: [go-test-diff, -base-dir, "{{repo_root}}/base", -tip-dir, "{{repo_root}}/tip", -packages, all]
+inputs: [base-dir, tip-dir]
+egress: none
+exit_map: {0: clean, 1: findings, default: tool-error}
+output: {format: junit-xml, path: go-test-diff.junit.xml}
+fixture: {repo: go-test-diff-red, expect: findings}

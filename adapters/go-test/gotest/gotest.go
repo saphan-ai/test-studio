@@ -1,6 +1,5 @@
-// Package gotest is the reporter.Runner that uses the `go` command: `go test -list` enumerates the
-// test items, and one `go test -json -run '^Name$'` per item runs them, so that each test is a
-// process of its own and can be handed its own step's trace context (see the README for the cost).
+// Package gotest is the reporter.Runner that uses the `go` command. It lists test items and
+// supports both one process per test and one process per package.
 package gotest
 
 import (
@@ -28,8 +27,8 @@ type Runner struct {
 }
 
 // refusedFlags are the go test flags that change which tests run, how often, or how the output is
-// shaped, and so make an item's reported result differ from what the test did: the adapter passes
-// `-count=1 -run ^Name$` itself and reads `-json` itself, and the go command keeps the last value.
+// shaped, and so make an item's reported result differ from what the test did. The adapter owns
+// the selection, count and JSON output flags, and the go command keeps the last value.
 var refusedFlags = []string{"run", "skip", "count", "list", "json"}
 
 // CheckArgs refuses go test flags (after `--`) that would make the adapter report a verdict it did
@@ -49,7 +48,7 @@ func CheckArgs(goArgs []string) error {
 		for _, f := range refusedFlags {
 			if name == f {
 				return fmt.Errorf("the go test flag -%s after `--` was refused, because it would make a reported result differ from what the test did "+
-					"(the adapter runs every test once, by its own name, and reads the result itself; -%s would override that, "+
+					"(the adapter runs every test once and reads the result itself; -%s would override that, "+
 					"so a failed test could be reported as passed or a listed test as an error). "+
 					"NEXT — remove -%s (all of -%s are refused) and run again; to run fewer tests, name fewer packages", f, f, f, strings.Join(refusedFlags, ", -"))
 			}
@@ -80,7 +79,7 @@ func (r Runner) List(ctx context.Context) ([]reporter.Item, error) {
 // Run implements reporter.Runner.
 func (r Runner) Run(ctx context.Context, it reporter.Item, env []string) reporter.Outcome {
 	if it.ListFailure != "" {
-		return reporter.Outcome{Result: reporter.ResultError, Failure: it.ListFailure}
+		return reporter.Outcome{Result: reporter.ResultError, Failure: it.ListFailure, Output: it.ListFailure}
 	}
 	args := append([]string{"test", "-json", "-count=1", "-run", "^" + regexp.QuoteMeta(it.Name) + "$"}, r.GoArgs...)
 	args = append(args, it.Package)
@@ -90,7 +89,7 @@ func (r Runner) Run(ctx context.Context, it reporter.Item, env []string) reporte
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	start := time.Now()
 	runErr := cmd.Run()
-	out := Classify(it.Name, stdout.Bytes(), time.Since(start))
+	out, _ := Classify(it.Name, stdout.Bytes(), time.Since(start))
 	if out.Result == reporter.ResultError && out.Failure == "" {
 		out.Failure = strings.TrimSpace(stderr.String())
 		if out.Failure == "" && runErr != nil {
@@ -98,6 +97,122 @@ func (r Runner) Run(ctx context.Context, it reporter.Item, env []string) reporte
 		}
 	}
 	return out
+}
+
+// RunPackage runs the listed tests of one package together. Results are keyed by test name.
+// env (KEY=value entries) is added to the environment of every go test process it starts.
+// No per-step trace context can enter a test that is already running in this process.
+func (r Runner) RunPackage(ctx context.Context, items []reporter.Item, env []string) map[string]reporter.Outcome {
+	outcomes := make(map[string]reporter.Outcome, len(items))
+	if len(items) == 0 {
+		return outcomes
+	}
+	pkg := items[0].Package
+	if items[0].ListFailure != "" {
+		outcomes[""] = reporter.Outcome{Result: reporter.ResultError, Failure: items[0].ListFailure, Output: items[0].ListFailure}
+		return outcomes
+	}
+	names := make([]string, 0, len(items))
+	for _, it := range items {
+		names = append(names, regexp.QuoteMeta(it.Name))
+	}
+	selection := "^(" + strings.Join(names, "|") + ")$"
+	args := append([]string{"test", "-json", "-count=1", "-run", selection}, r.GoArgs...)
+	args = append(args, pkg)
+	cmd := r.command(ctx, args...)
+	cmd.Env = append(cmd.Env, env...)
+	stdout, pipeErr := cmd.StdoutPipe()
+	if pipeErr != nil {
+		for _, it := range items {
+			outcomes[it.Name] = r.Run(ctx, it, env)
+		}
+		return outcomes
+	}
+	var stderr limitedOutput
+	cmd.Stderr = &stderr
+	states := make(map[string]*packageTestState, len(items))
+	for _, it := range items {
+		states[it.Name] = &packageTestState{}
+	}
+	var pkgOut limitedOutput
+	start := time.Now()
+	var runErr error
+	if err := cmd.Start(); err != nil {
+		runErr = err
+	} else {
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
+		for sc.Scan() {
+			var ev testEvent
+			if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+				_, _ = pkgOut.Write(sc.Bytes())
+				continue
+			}
+			if ev.Test == "" {
+				if ev.Action == "output" {
+					_, _ = pkgOut.Write([]byte(ev.Output))
+				}
+				continue
+			}
+			name, _, _ := strings.Cut(ev.Test, "/")
+			state := states[name]
+			if state == nil {
+				continue
+			}
+			if ev.Test == name && ev.Action == "run" {
+				state.started = true
+			}
+			if ev.Test == name && (ev.Action == "pass" || ev.Action == "fail" || ev.Action == "skip") {
+				state.result, state.elapsed = ev.Action, ev.Elapsed
+			}
+			if ev.Action == "output" {
+				if panicked([]string{ev.Output}) {
+					state.panicked = true
+				}
+				_, _ = state.output.Write([]byte(ev.Output))
+			}
+		}
+		if err := sc.Err(); err != nil {
+			_, _ = pkgOut.Write([]byte(err.Error()))
+		}
+		runErr = cmd.Wait()
+	}
+	wall := time.Since(start)
+	_, _ = pkgOut.Write([]byte(stderr.String()))
+	for _, it := range items {
+		state := states[it.Name]
+		if !state.started {
+			outcomes[it.Name] = r.Run(ctx, it, env)
+			continue
+		}
+		out := state.outcome(pkgOut.String(), wall)
+		if out.Result == reporter.ResultError && out.Failure == "" && runErr != nil {
+			out.Failure = "go test " + pkg + " reported no result for " + it.Name + ": " + runErr.Error()
+		}
+		outcomes[it.Name] = out
+	}
+	return outcomes
+}
+
+func (s *packageTestState) outcome(pkgOutput string, wall time.Duration) reporter.Outcome {
+	duration := wall
+	if s.result != "" {
+		duration = time.Duration(s.elapsed * float64(time.Second))
+	}
+	text := strings.TrimSpace(s.output.String())
+	switch {
+	case s.result == "":
+		both := strings.TrimSpace(text + pkgOutput)
+		return reporter.Outcome{Result: reporter.ResultError, Duration: duration, Failure: both, Output: both}
+	case s.result == "skip":
+		return reporter.Outcome{Result: reporter.ResultSkip, Duration: duration, Output: text}
+	case s.result == "pass":
+		return reporter.Outcome{Result: reporter.ResultPass, Duration: duration, Output: text}
+	case s.panicked:
+		return reporter.Outcome{Result: reporter.ResultError, Duration: duration, Failure: text, Output: text}
+	default:
+		return reporter.Outcome{Result: reporter.ResultFail, Duration: duration, Failure: text, Output: text}
+	}
 }
 
 func (r Runner) command(ctx context.Context, args ...string) *exec.Cmd {
@@ -162,14 +277,56 @@ type testEvent struct {
 	Elapsed float64 `json:"Elapsed"`
 }
 
+// maxPackageOutputBytes bounds the retained output of each listed test and the
+// package-level diagnostics. The reporter's log evidence has the same limit.
+const maxPackageOutputBytes = 1 << 20
+
+const outputTruncated = "\n[output truncated]"
+
+type limitedOutput struct {
+	text      bytes.Buffer
+	truncated bool
+}
+
+func (o *limitedOutput) Write(p []byte) (int, error) {
+	n := len(p)
+	remaining := maxPackageOutputBytes - o.text.Len() - len(outputTruncated)
+	if remaining < 0 {
+		remaining = 0
+	}
+	if len(p) > remaining {
+		p = p[:remaining]
+		o.truncated = true
+	}
+	_, _ = o.text.Write(p)
+	return n, nil
+}
+
+func (o *limitedOutput) String() string {
+	if o.truncated {
+		return o.text.String() + outputTruncated
+	}
+	return o.text.String()
+}
+
+type packageTestState struct {
+	started  bool
+	result   string
+	elapsed  float64
+	output   limitedOutput
+	panicked bool
+}
+
 // Classify turns the `go test -json` output of one `-run '^name$'` invocation into an outcome.
 // The result of the item is the pass, fail or skip event of the test named name. The result is
 // `error`, not `fail`, when the test panicked or produced no result at all (the package did not
 // build, timed out or crashed): a failed assertion is a test saying no; those are the test not
 // getting to say anything. Output of subtests is part of their parent's failure text.
-func Classify(name string, jsonOutput []byte, wall time.Duration) reporter.Outcome {
-	var testOut, pkgOut []string
-	result, elapsed, haveElapsed := "", 0.0, false
+// cutOff is true when the test was cut off before reaching a verdict (a timeout or a crash):
+// such a test's reds are not a red set, and the whole side must be refused.
+func Classify(name string, jsonOutput []byte, wall time.Duration) (outcome reporter.Outcome, cutOff bool) {
+	var pkgOut []string
+	var events []testEvent
 	sc := bufio.NewScanner(bytes.NewReader(jsonOutput))
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
 	for sc.Scan() {
@@ -178,13 +335,26 @@ func Classify(name string, jsonOutput []byte, wall time.Duration) reporter.Outco
 			pkgOut = append(pkgOut, sc.Text()) // a line that is not an event: build output of an older go command
 			continue
 		}
+		if ev.Test == "" {
+			if ev.Action == "output" {
+				pkgOut = append(pkgOut, ev.Output)
+			}
+		} else {
+			events = append(events, ev)
+		}
+	}
+	return classifyEvents(name, events, pkgOut, wall)
+}
+
+func classifyEvents(name string, events []testEvent, pkgOut []string, wall time.Duration) (outcome reporter.Outcome, cutOff bool) {
+	var testOut []string
+	result, elapsed, haveElapsed := "", 0.0, false
+	for _, ev := range events {
 		switch {
 		case ev.Test == name && (ev.Action == "pass" || ev.Action == "fail" || ev.Action == "skip"):
 			result, elapsed, haveElapsed = ev.Action, ev.Elapsed, true
 		case ev.Action == "output" && (ev.Test == name || strings.HasPrefix(ev.Test, name+"/")):
 			testOut = append(testOut, ev.Output)
-		case ev.Action == "output" && ev.Test == "":
-			pkgOut = append(pkgOut, ev.Output)
 		}
 	}
 	duration := wall
@@ -196,16 +366,17 @@ func Classify(name string, jsonOutput []byte, wall time.Duration) reporter.Outco
 	case result == "":
 		// No result event: a timeout or a crash. What the test itself printed (the panic and goroutine
 		// dump of a timeout) is the cause, so it goes first, together with the package's output.
+		cutOff = true
 		both := strings.TrimSpace(strings.Join(append(testOut, pkgOut...), ""))
-		return reporter.Outcome{Result: reporter.ResultError, Duration: duration, Failure: both, Output: both}
+		return reporter.Outcome{Result: reporter.ResultError, Duration: duration, Failure: both, Output: both}, true
 	case result == "skip":
-		return reporter.Outcome{Result: reporter.ResultSkip, Duration: duration, Output: text}
+		return reporter.Outcome{Result: reporter.ResultSkip, Duration: duration, Output: text}, false
 	case result == "pass":
-		return reporter.Outcome{Result: reporter.ResultPass, Duration: duration, Output: text}
+		return reporter.Outcome{Result: reporter.ResultPass, Duration: duration, Output: text}, false
 	case panicked(testOut):
-		return reporter.Outcome{Result: reporter.ResultError, Duration: duration, Failure: text, Output: text}
+		return reporter.Outcome{Result: reporter.ResultError, Duration: duration, Failure: text, Output: text}, false
 	default:
-		return reporter.Outcome{Result: reporter.ResultFail, Duration: duration, Failure: text, Output: text}
+		return reporter.Outcome{Result: reporter.ResultFail, Duration: duration, Failure: text, Output: text}, false
 	}
 }
 

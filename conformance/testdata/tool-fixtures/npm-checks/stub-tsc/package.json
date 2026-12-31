@@ -1,0 +1,10 @@
+{
+  "name": "typescript",
+  "version": "0.0.0-stand-in",
+  "private": true,
+  "description": "Platform-free stand-in for tsc, used only by the npm-checks fixture; not a TypeScript compiler.",
+  "license": "Apache-2.0",
+  "bin": {
+    "tsc": "bin/tsc.js"
+  }
+}

@@ -8,6 +8,8 @@ import type { Refusal } from './wire.ts';
 export const RETRY = { attempts: 3, firstBackoffMs: 250 } as const;
 export const HTTP_TIMEOUT_MS = 30_000;
 export const MAX_RESPONSE_BYTES = 8 << 20;
+/** The longest one `send` can take: every attempt times out, and every backoff between them. */
+export const CLIENT_WORST_CASE_MS = RETRY.attempts * HTTP_TIMEOUT_MS + RETRY.firstBackoffMs * (2 ** (RETRY.attempts - 1) - 1);
 const STATUS_REFUSAL_MIN = 400;
 const STATUS_SERVER_ERROR_MIN = 500;
 

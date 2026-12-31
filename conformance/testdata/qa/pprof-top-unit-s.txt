@@ -1,0 +1,7 @@
+File: busy
+Type: cpu
+Time: 2026-12-23 19:10:32 UTC
+Duration: 1.50s, Total samples = 1.55s (103.31%)
+Showing nodes accounting for 1.55s, 100% of 1.55s total
+      flat  flat%   sum%        cum   cum%
+     1.55s   100%   100%      1.55s   100%  main.busy

@@ -16,14 +16,15 @@ const SpecVersion = "v1"
 // Environment variables an adapter reads. The first group is what the conformance runner (and, in
 // production, the core or a Saphan Studio leg) puts into the adapter's environment.
 const (
-	EnvCoreURL    = "TESTS_CORE_URL"            // base URL of the Test Studio core
-	EnvRunToken   = "TESTS_RUN_TOKEN"           // optional: a test-run credential handed on by a parent process
-	EnvResultFile = "TESTS_RESULT_FILE"         // path the adapter writes the run result to
-	EnvProject    = "TESTS_PROJECT"             // optional: the project name the launch is recorded under (v1.3)
-	EnvLegRunID   = "MOCKS_RUN_ID"              // inside a leg: the leg's run id
-	EnvLegToken   = "MOCKS_RUN_TOKEN"           // inside a leg: the leg's run credential
-	EnvMocksURL   = "MOCKS_CORE_URL"            // inside a leg: base URL of the Mock Studio core
-	EnvSutURL     = "TESTS_CONFORMANCE_SUT_URL" // conformance only: the stand-in system under test
+	EnvCoreURL       = "TESTS_CORE_URL"            // base URL of the Test Studio core
+	EnvRunToken      = "TESTS_RUN_TOKEN"           // optional: a test-run credential handed on by a parent process
+	EnvResultFile    = "TESTS_RESULT_FILE"         // path the adapter writes the run result to
+	EnvProject       = "TESTS_PROJECT"             // optional: the project name the launch is recorded under (v1.3)
+	EnvMockEndpoints = "TESTS_MOCK_ENDPOINTS"      // optional: for the tests of a standalone run, where its mocks listen (v1.4)
+	EnvLegRunID      = "MOCKS_RUN_ID"              // inside a leg: the leg's run id
+	EnvLegToken      = "MOCKS_RUN_TOKEN"           // inside a leg: the leg's run credential
+	EnvMocksURL      = "MOCKS_CORE_URL"            // inside a leg: base URL of the Mock Studio core
+	EnvSutURL        = "TESTS_CONFORMANCE_SUT_URL" // conformance only: the stand-in system under test
 )
 
 // HTTP headers. No header outside this list and the W3C ones is defined.

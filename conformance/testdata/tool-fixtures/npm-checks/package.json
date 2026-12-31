@@ -1,0 +1,14 @@
+{
+  "name": "npm-checks",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline fixture for the npm catalogue actions: no network, and no dependency beyond the local stand-in compiler in stub-tsc.",
+  "devDependencies": {
+    "typescript": "file:./stub-tsc"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node tests/run.js",
+    "build": "tsc"
+  }
+}

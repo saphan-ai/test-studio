@@ -57,6 +57,11 @@ const (
 	// The mutant of v1.3: the adapter's own project name is sent though TESTS_PROJECT is set.
 	MutantProjectIgnoresLaunch = "project-ignores-launch"
 
+	// The mutants of v1.4, seen only by mock-endpoints-handed-on: a standalone run whose tests are
+	// handed no address, and a leg whose tests are handed the inherited value.
+	MutantEndpointsNotHandedOn = "mock-endpoints-not-handed-on"
+	MutantEndpointsInherited   = "mock-endpoints-inherited"
+
 	// The profiles of v1.2 (section 1.1 of the specification).
 	ProfileLive   = "live"
 	ProfileImport = "import"
@@ -104,12 +109,14 @@ type adapter struct {
 	profile      string
 	evidenceKind string
 
-	coreURL  string
-	opened   proto.TestRunOpened
-	runCred  string
-	events   int
-	started  time.Time
-	failures int // calls the core refused; reported, never fatal
+	coreURL string
+	opened  proto.TestRunOpened
+	// mockEndpoints is the TESTS_MOCK_ENDPOINTS the items are handed; empty: the variable is absent.
+	mockEndpoints string
+	runCred       string
+	events        int
+	started       time.Time
+	failures      int // calls the core refused; reported, never fatal
 }
 
 // Main runs the adapter and returns its exit status. rt is the HTTP transport (nil for the
@@ -255,12 +262,48 @@ func (a *adapter) open(proj Project) error {
 		return fmt.Errorf("refused [%s]: %s is %q and the core's answer names %q; they must name one Mock Studio core",
 			proto.ReasonMocksCoreMismatch, proto.EnvMocksURL, env, a.opened.MocksCoreURL)
 	}
+	if err := a.handOnEndpoints(legRun != ""); err != nil {
+		return err
+	}
 	summary := "test run opened for project " + proj.Project
 	if a.mutant == MutantCredentialSummary {
 		summary += " with credential " + a.opened.Credential // breaks one rule: a credential in a summary
 	}
 	a.emit("run.opened", "", "", summary, "", nil)
 	return nil
+}
+
+// handOnEndpoints decides what the items find in TESTS_MOCK_ENDPOINTS (specification section 4):
+// the open answer's endpoints in a standalone run that names a mock, and nothing otherwise.
+func (a *adapter) handOnEndpoints(leg bool) error {
+	switch {
+	case leg && a.mutant == MutantEndpointsInherited:
+		a.mockEndpoints = a.env[proto.EnvMockEndpoints] // breaks one rule: an inherited value reaches a test
+	case !leg && a.mutant != MutantEndpointsNotHandedOn && len(a.opened.Endpoints) > 0:
+		raw, err := json.Marshal(a.opened.Endpoints)
+		if err != nil {
+			return err
+		}
+		a.mockEndpoints = string(raw)
+	}
+	return nil
+}
+
+// callMock stands for the test using its mock: when it is handed the addresses, it posts their
+// value, unchanged, to its mock's address with the step's trace headers.
+func (a *adapter) callMock(it Item, ss proto.StepStarted) {
+	if it.Scenario == nil || a.mockEndpoints == "" {
+		return
+	}
+	var eps map[string]proto.Endpoint
+	if err := json.Unmarshal([]byte(a.mockEndpoints), &eps); err != nil {
+		a.failures++
+		return
+	}
+	hdr := map[string]string{proto.HeaderTraceparent: ss.Traceparent, proto.HeaderBaggage: ss.Baggage, "Content-Type": "application/json"}
+	if _, err := a.rawCall("POST", eps[it.Scenario.Mock].URL, "", hdr, []byte(a.mockEndpoints), nil); err != nil {
+		a.failures++
+	}
 }
 
 // runItem turns one test item into one step: one start, one result carrying the item's final
@@ -292,6 +335,7 @@ func (a *adapter) runItem(i int, stepID string, it Item, counts *proto.Counts) {
 		t0 := time.Now()
 		a.setScenario(it)
 		a.callSUT(it, ss)
+		a.callMock(it, ss)
 		duration = time.Since(t0).Milliseconds()
 	}
 	res := proto.StepResult{StepID: &stepID, Result: result, DurationMS: &duration, Failure: it.Failure}

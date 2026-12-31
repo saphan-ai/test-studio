@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -94,7 +95,7 @@ func TestClassify(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := gotest.Classify("TestX", c.input, 5*time.Second)
+			got, _ := gotest.Classify("TestX", c.input, 5*time.Second)
 			if got.Result != c.wantResult || got.Duration != c.wantDuration {
 				t.Fatalf("got %+v, want result %s duration %s", got, c.wantResult, c.wantDuration)
 			}
@@ -123,8 +124,8 @@ func TestRunnerOverRealGoTests(t *testing.T) {
 	for _, it := range items {
 		byName[filepath.Base(it.Package)+"."+it.Name] = it
 	}
-	if len(items) != 9 {
-		t.Fatalf("listed %d items %+v, want 5 of envprobe and 4 of sample", len(items), items)
+	if len(items) != 10 {
+		t.Fatalf("listed %d items %+v, want 5 of envprobe and 5 of sample", len(items), items)
 	}
 	traceparent := "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
 	handed := []string{"TESTS_STEP_TRACEPARENT=" + traceparent, "TESTS_STEP_BAGGAGE=mocks.run=r1,mocks.step=s1"}
@@ -133,6 +134,7 @@ func TestRunnerOverRealGoTests(t *testing.T) {
 		"envprobe.TestSkipsToo": reporter.ResultSkip, "envprobe.TestFailsInSubtest": reporter.ResultFail, "envprobe.TestPanics": reporter.ResultError,
 		"sample.TestPasses": reporter.ResultPass, "sample.TestFails": reporter.ResultFail, "sample.TestSkipped": reporter.ResultSkip,
 		"sample.TestCallsSystemUnderTest": reporter.ResultSkip, // TESTS_CONFORMANCE_SUT_URL is not set here
+		"sample.TestCallsItsMock":         reporter.ResultSkip, // TESTS_MOCK_ENDPOINTS is not set here
 	}
 	for key, result := range want {
 		it, ok := byName[key]
@@ -228,5 +230,49 @@ func TestRunnerReportsABuildFailureAsAnErrorItem(t *testing.T) {
 	got := r.Run(context.Background(), items[0], nil)
 	if got.Result != reporter.ResultError || !strings.Contains(got.Failure, "undefined") {
 		t.Errorf("got %+v, want an error naming the compile failure", got)
+	}
+}
+
+// The env given to Run and to RunPackage reaches the test process, a test that RunPackage has to
+// start again on its own included.
+func TestRunnerHandsItsEnvToTheTestProcess(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This go command starts no test of a package run, so each listed test is run again by itself.
+	noPackageRun := filepath.Join(t.TempDir(), "go")
+	if err := os.WriteFile(noPackageRun, []byte("#!/bin/sh\ncase \"$*\" in *'^('*) exit 1;; esac\nexec '"+goBin+"' \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	item := reporter.Item{Package: "github.com/saphan-ai/test-studio/adapters/go-test/testdata/envprobe", Name: "TestReportsItsEnvironment"}
+	const value = `{"a":{"protocol":"http","url":"http://mock.example.test/a"}}`
+	env := []string{"TESTS_MOCK_ENDPOINTS=" + value}
+	for _, tc := range []struct {
+		name string
+		bin  string
+		run  func(gotest.Runner)
+	}{
+		{"Run", "", func(r gotest.Runner) { r.Run(context.Background(), item, env) }},
+		{"RunPackage", "", func(r gotest.Runner) { r.RunPackage(context.Background(), []reporter.Item{item}, env) }},
+		{"RunPackage, the test started again", noPackageRun, func(r gotest.Runner) { r.RunPackage(context.Background(), []reporter.Item{item}, env) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probeOut := filepath.Join(t.TempDir(), "probe.json")
+			tc.run(gotest.Runner{GoBin: tc.bin, Environ: append(reporter.Scrub(os.Environ()), "ENVPROBE_OUT="+probeOut)})
+			raw, err := os.ReadFile(probeOut)
+			if err != nil {
+				t.Fatal("the probe test did not run: ", err)
+			}
+			var probe struct {
+				MockEndpoints string `json:"mock_endpoints"`
+			}
+			if err := json.Unmarshal(raw, &probe); err != nil {
+				t.Fatal(err)
+			}
+			if probe.MockEndpoints != value {
+				t.Errorf("the test found %q, want %q", probe.MockEndpoints, value)
+			}
+		})
 	}
 }

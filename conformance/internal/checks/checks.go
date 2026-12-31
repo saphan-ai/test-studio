@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 
@@ -33,7 +34,12 @@ const (
 	IDMockControl     = "mock-control-bypass"
 	IDComposition     = "sample-composition"
 	IDRefusalRetried  = "refusal-not-retried"
+	IDMockEndpoints   = "mock-endpoints-handed-on" // made only when Input.MockEndpoints is set (v1.4)
 )
+
+// InheritedMockPath is the path, on the stand-in server, of the address the suite puts in the adapter's
+// own TESTS_MOCK_ENDPOINTS. It stands for another run's mock, so no test may be handed it.
+const InheritedMockPath = "/mock/inherited/sample-http"
 
 // Input is everything the checks read.
 type Input struct {
@@ -44,6 +50,9 @@ type Input struct {
 	// LaunchProject is the value the suite put in TESTS_PROJECT; empty when none was set, which
 	// leaves the adapter free to use its own default (specification section 4).
 	LaunchProject string
+	// MockEndpoints asks for mock-endpoints-handed-on; the suite has then put an inherited
+	// TESTS_MOCK_ENDPOINTS, naming InheritedMockPath, in the adapter's environment.
+	MockEndpoints bool
 	LegRunID      string // leg mode: the run id put in the adapter's environment
 	LegToken      string // leg mode: the run credential put in the adapter's environment
 	Served        []string
@@ -102,12 +111,16 @@ func fail(id, format string, a ...any) Result {
 // All runs every check, in the order the specification lists them.
 func All(in Input) []Result {
 	f := derive(in)
-	return []Result{
+	results := []Result{
 		specVersion(in, f), runOpened(in, f), noSecondRun(in, f), stepPerItem(in, f), stepResult(in, f),
 		traceparent(in, f), evidenceDigest(in, f), eventsValid(in, f), runResultSchema(in, f),
 		runResultCounts(in, f), credentialSent(in, f), credentialLeak(in, f), mockControl(in, f),
 		sampleComposition(in, f), refusalNotRetried(in, f),
 	}
+	if in.MockEndpoints {
+		results = append(results, mockEndpoints(in, f))
+	}
+	return results
 }
 
 // facts are what the recording says about the run, derived once.
@@ -717,15 +730,93 @@ func refusalNotRetried(in Input, _ facts) Result {
 	return ok(IDRefusalRetried, "%d calls were refused by name and none was sent again unchanged", n)
 }
 
-func mockControl(in Input, _ facts) Result {
-	via := 0
+func mockControl(in Input, f facts) Result {
+	via, used := 0, 0
 	for _, c := range in.Calls {
 		if c.Service == stubs.ServiceWorld && strings.HasPrefix(c.Path, "/mock/") {
-			return fail(IDMockControl, "call %d (%s %s) reached a mock's own URL; a mock is controlled only through the Mock Studio core", c.Seq, c.Method, redactPath(c.Path))
+			if !testsOwnUse(in, f, c) {
+				return fail(IDMockControl, "call %d (%s %s) reached a mock's own URL; a mock is controlled only through the Mock Studio core", c.Seq, c.Method, redactPath(c.Path))
+			}
+			used++
 		}
 		if c.Service == stubs.ServiceMocks {
 			via++
 		}
 	}
+	if used > 0 {
+		return ok(IDMockControl, "%d calls observed, %d of them a test's own use of a mock and no other to a mock's own URL; %d went through the Mock Studio core", len(in.Calls), used, via)
+	}
 	return ok(IDMockControl, "%d calls observed, none to a mock's own URL; %d went through the Mock Studio core", len(in.Calls), via)
+}
+
+// testsOwnUse says whether a request to a mock's URL is what a test does with it: a POST to exactly
+// an address the suite named, carrying a traceparent the core handed out.
+func testsOwnUse(in Input, f facts, c stubs.Call) bool {
+	named := runMockPaths(f)[c.Path] || (in.MockEndpoints && c.Path == InheritedMockPath)
+	return c.Method == http.MethodPost && named && handedOut(f, c.Header.Get(proto.HeaderTraceparent))
+}
+
+// runMockPaths is the path of every mock address the accepted open or attach answer named.
+func runMockPaths(f facts) map[string]bool {
+	paths := map[string]bool{}
+	if f.opened == nil {
+		return paths
+	}
+	for _, ep := range f.opened.Endpoints {
+		if u, err := url.Parse(ep.URL); err == nil {
+			paths[u.RequestURI()] = true
+		}
+	}
+	return paths
+}
+
+func handedOut(f facts, traceparent string) bool {
+	for _, s := range f.issued {
+		if s.Traceparent == traceparent {
+			return true
+		}
+	}
+	return false
+}
+
+// mockEndpoints measures specification section 4's TESTS_MOCK_ENDPOINTS from what the sample
+// project's test sent: it posts the variable's value, unchanged, to the address the value names.
+func mockEndpoints(in Input, f facts) Result {
+	for _, c := range in.Calls {
+		if c.Service != stubs.ServiceWorld || !strings.HasPrefix(c.Path, "/mock/") {
+			continue
+		}
+		if c.Path == InheritedMockPath {
+			return fail(IDMockEndpoints, "call %d reached the address of the %s the adapter inherited; an inherited value holds another run's addresses and never reaches a test", c.Seq, proto.EnvMockEndpoints)
+		}
+		if in.Mode == stubs.ModeLeg {
+			return fail(IDMockEndpoints, "call %d (%s %s) reached a mock's address inside a leg, where %s is absent from a test", c.Seq, c.Method, redactPath(c.Path), proto.EnvMockEndpoints)
+		}
+	}
+	if in.Mode == stubs.ModeLeg {
+		return ok(IDMockEndpoints, "no request reached a mock's address inside a leg")
+	}
+	if f.opened == nil || len(f.opened.Endpoints) == 0 {
+		return fail(IDMockEndpoints, "the accepted open answer named no mock, so no test could be handed an address; the adapter must ask for one")
+	}
+	// proto.Endpoint holds protocol and url and nothing else, so what else the answer's entries hold
+	// is not expected of a test. A map of strings always encodes and decodes.
+	encoded, _ := json.Marshal(f.opened.Endpoints)
+	want, _ := decodeJSONDocument(encoded)
+	paths, wrong := runMockPaths(f), "none arrived"
+	for _, c := range in.Calls {
+		if c.Service != stubs.ServiceWorld || c.Method != http.MethodPost || !paths[c.Path] {
+			continue
+		}
+		got, isJSON := decodeJSONDocument(c.Body)
+		switch {
+		case !handedOut(f, c.Header.Get(proto.HeaderTraceparent)):
+			wrong = fmt.Sprintf("call %d carried no traceparent the core handed out", c.Seq)
+		case !isJSON || !reflect.DeepEqual(got, want):
+			wrong = fmt.Sprintf("the body of call %d is not the protocol and url of each mock of the open answer", c.Seq)
+		default:
+			return ok(IDMockEndpoints, "call %d reached a mock of this run with a traceparent the core handed out and, as its body, the protocol and url of each mock of the open answer", c.Seq)
+		}
+	}
+	return fail(IDMockEndpoints, "no test showed it was handed this run's %s by a POST to a mock's address: %s", proto.EnvMockEndpoints, wrong)
 }

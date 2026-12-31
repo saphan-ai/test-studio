@@ -20,7 +20,8 @@ func TestReportsItsEnvironment(t *testing.T) {
 			leaked = append(leaked, k)
 		}
 	}
-	doc, err := json.Marshal(map[string]any{"traceparent": tp, "baggage": bg, "ok": ok, "token_variables": leaked})
+	mocks, hasMocks := os.LookupEnv("TESTS_MOCK_ENDPOINTS")
+	doc, err := json.Marshal(map[string]any{"mock_endpoints": mocks, "has_mock_endpoints": hasMocks, "traceparent": tp, "baggage": bg, "ok": ok, "token_variables": leaked})
 	if err != nil {
 		t.Fatal(err)
 	}

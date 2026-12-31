@@ -18,8 +18,8 @@ A key that is not listed here is refused. The document is exactly one JSON value
 | `kind` | yes | `load` or `fault` |
 | `load` | yes | the load measurement, always present |
 | `fault` | only when `kind` is `fault` | the fault measurement; absent when `kind` is `load` |
-| `processes` | no | resource samples; filled by a later sampler, this command leaves it absent |
-| `budgets` | yes | array of `{key, limit, actual, breached}`, one entry per configured budget |
+| `processes` | no | resource samples; filled when `--cpu-profile-top`, `--process` and `--max-rss-bytes` are given together |
+| `budgets` | yes | array of `{key, limit, actual, breached}`, one entry per configured budget; `qa.budget.process_cpu_seconds_max` is present only when a CPU profile was given |
 | `verdict` | yes | `pass` or `breach`: `breach` when any judged budget is breached |
 
 ### `tool`
@@ -46,11 +46,15 @@ A key that is not listed here is refused. The document is exactly one JSON value
 
 ### `processes`
 
-Optional array of `{name string, cpu_seconds number>=0, max_rss_bytes integer>=0}`. Documented here because a later sampler fills it; `qa-normalize` leaves it absent.
+Optional array of `{name string, cpu_seconds number>=0, max_rss_bytes integer>=0}`. `qa-normalize` writes one entry when the caller passes `--cpu-profile-top`, `--process` and `--max-rss-bytes` together, and leaves the key absent otherwise. One of those flags without the others is a usage error that names the missing flag.
+
+- `name`: the process name declared by the caller (`--process`).
+- `cpu_seconds`: CPU time from the `Total samples` line of `--cpu-profile-top`, which is the text `go tool pprof -top` printed for a CPU profile. The reader converts the printed unit (`ns`, `us`, `ms`, `s`, `hrs`) to seconds. It does not read a binary profile. A file with no `Total samples` line, with two of them, with a unit it does not know, with a sample type that is not CPU time, or with a negative or non-finite number is an input error that names the file and what was wrong. The command never writes a zero in place of a reading.
+- `max_rss_bytes`: peak RSS declared by the caller (`--max-rss-bytes`). A CPU profile holds no peak memory, so this command cannot measure it.
 
 ### `budgets`
 
-Array of `{key string, limit number, actual number, breached boolean}`, one entry per configured budget, in config order.
+Array of `{key string, limit number, actual number, breached boolean}`, one entry per configured budget, in config order. The process CPU budget is included only when a profile was given.
 
 ### `verdict`
 
@@ -72,8 +76,11 @@ Config keys with defaults, overridable by a flat YAML budgets file (one mapping,
 | `qa.budget.latency_p95_ms` | 300 | limit > 0 |
 | `qa.budget.error_rate` | 0.01 | limit > 0 |
 | `qa.budget.throughput_min_rps` | 0 | limit > 0 |
+| `qa.budget.process_cpu_seconds_max` | 0 | limit > 0, and only when a CPU profile was given |
 
 A value of 0 means not judged: such an entry is written as `limit: 0` with its measured `actual` and `breached: false`, contributes nothing to the verdict, and is not printed on stdout. There is no separate `judged` field in the document or the schema: judged-ness is `limit > 0`, so a reader derives it from the document and this section rather than from an extra key.
+
+`qa.budget.process_cpu_seconds_max` is judged like the others: breached when the actual is above the limit. Its entry is in the document only when a profile was given. A limit above 0 with no profile is a named refusal: a budget nobody measured must not pass.
 
 An unknown key is refused, naming it. A negative value is refused, naming it. A non-finite value (`.inf` or `.nan`) is refused, naming it.
 
@@ -89,10 +96,16 @@ An unknown key is refused, naming it. A negative value is refused, naming it. A 
 
 A missing metric or stat is an input error, naming the metric and the stat. Malformed JSON, malformed YAML budgets, and trailing data after the first JSON value are input errors. The k6 field names are as k6 documents them and are unmeasured until the first pinned k6 run.
 
+## The CPU profile input
+
+`--cpu-profile-top` is the text that `go tool pprof -top` printed. `--process` is the process name. `--max-rss-bytes` is the peak RSS the caller declares. The three flags are given together or not at all, and an empty value is refused.
+
 ## Stdout
 
 One `BUDGET <key> limit <l> actual <a> ok|BREACH` line per judged budget, then `verdict: pass|breach`, then on every path the last line:
 
 `remark: percentiles are from k6's summary; they are coordinated-omission-safe only for an open-model run.`
+
+When a profile was given, one more `remark:` line stands before that last line: CPU seconds come from samples of the profiled window, not from the whole life of the process, and the memory figure was declared by the caller.
 
 Numbers are printed with `strconv.FormatFloat(x, 'f', -1, 64)`.

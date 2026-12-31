@@ -463,3 +463,181 @@ describe('beside Node\'s own reporter', () => {
     }
   });
 });
+
+/** Where the fake core says two mocks listen. */
+const MOCK_A = { protocol: 'http', url: 'http://mock.example.test/a' };
+const MOCK_B = { protocol: 'grpc', url: 'http://mock.example.test/b' };
+/** The value a parent process of another run would hand down. */
+const INHERITED = '{"other":{"protocol":"http","url":"http://mock.example.test/other"}}';
+/** Long enough that a reporter which does not wait for the open starts its test files first. */
+const OPEN_DELAY_MS = 500;
+
+/** Runs the `mocks` fixture and returns what each of its two files found, null for an absent variable. */
+async function runMocks(env: Record<string, string>, extraArgs: string[] = []): Promise<Run & { found: Array<string | null> }> {
+  const dir = scratch();
+  try {
+    const args = extraArgs.length === 0 ? [] : [...extraArgs, `--test-reporter=${reporterModule}`, '--test-reporter-destination=stdout'];
+    const run = await runFixture('mocks', { MOCKS_OUT: dir, ...env }, args);
+    const found = ['first', 'second'].map((n) => (JSON.parse(readFileSync(path.join(dir, `${n}.json`), 'utf8')) as { value: string | null }).value);
+    return { ...run, found };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** An address on loopback where nothing listens. */
+async function closedAddress(): Promise<string> {
+  const core = await startFakeCore();
+  await core.close();
+  return core.url;
+}
+
+describe('where the mocks of a run listen', () => {
+  for (const [title, asked, names, endpoints] of [
+    ['one mock', 'a', ['a'], { a: MOCK_A }],
+    ['two mocks, with blanks and empty entries in the list', ' a, ,b ,', ['a', 'b'], { a: MOCK_A, b: MOCK_B }],
+  ] as Array<[string, string, string[], Record<string, unknown>]>) {
+    for (const isolation of ['process', 'none']) {
+      test(`every test file finds the addresses of ${title} from its first line, isolation ${isolation}`, async () => {
+        const core = await startFakeCore(['v1'], { endpoints, openDelayMs: OPEN_DELAY_MS });
+        try {
+          const run = await runMocks(
+            { TESTS_CORE_URL: core.url, TESTS_NODE_MOCKS: asked, TESTS_MOCK_ENDPOINTS: INHERITED },
+            isolation === 'none' ? ['--test-isolation=none'] : [],
+          );
+          assert.equal(run.code, 0, `${run.stdout}${run.stderr}`);
+          for (const value of run.found) assert.deepEqual(JSON.parse(value ?? 'null'), endpoints);
+          assert.equal(core.calls.filter((c) => c === 'POST /v1/test-runs').length, 1, core.calls.join(' | '));
+          assert.deepEqual(core.mocks, [names]);
+          assert.equal(core.closed.length, 1);
+        } finally {
+          await core.close();
+        }
+      });
+    }
+  }
+
+  test('a test is given the protocol and url of a mock and nothing else of the answer', async () => {
+    const core = await startFakeCore(['v1'], { endpoints: { a: { ...MOCK_A, token: 'ttr_shaped-extra-value-456' } } });
+    try {
+      const run = await runMocks({ TESTS_CORE_URL: core.url, TESTS_NODE_MOCKS: 'a' });
+      for (const value of run.found) {
+        assert.ok(value !== null && !value.includes('ttr_shaped-extra-value-456'), String(value));
+        assert.deepEqual(JSON.parse(value), { a: MOCK_A });
+      }
+    } finally {
+      await core.close();
+    }
+  });
+
+  test('an answer that names no mock leaves the variable absent', async () => {
+    const core = await startFakeCore(['v1'], { endpoints: {} });
+    try {
+      const run = await runMocks({ TESTS_CORE_URL: core.url, TESTS_NODE_MOCKS: 'a', TESTS_MOCK_ENDPOINTS: INHERITED });
+      assert.deepEqual(run.found, [null, null]);
+    } finally {
+      await core.close();
+    }
+  });
+
+  for (const [title, env] of [
+    ['a run that does not ask for mocks', {}],
+    ['a run whose list is only commas and blanks', { TESTS_NODE_MOCKS: ' , ,' }],
+    ['a leg', { TESTS_NODE_MOCKS: 'a', MOCKS_RUN_ID: 'run-fake0001', MOCKS_RUN_TOKEN: LEG_TOKEN }],
+  ] as Array<[string, Record<string, string>]>) {
+    test(`in ${title} no mock is asked for and the variable is absent, inherited or not`, async () => {
+      const core = await startFakeCore(['v1'], { endpoints: { a: MOCK_A } });
+      try {
+        // The second file starts after the open was answered, so a variable set by then would show in it.
+        const run = await runMocks({ TESTS_CORE_URL: core.url, TESTS_MOCK_ENDPOINTS: INHERITED, MOCKS_AWAIT_OPEN: '1', ...env }, ['--test-concurrency=1']);
+        assert.equal(run.code, 0, `${run.stdout}${run.stderr}`);
+        assert.deepEqual(run.found, [null, null]);
+        assert.deepEqual(core.mocks, [undefined]);
+      } finally {
+        await core.close();
+      }
+    });
+  }
+
+  for (const [title, start] of [
+    ['a core that refuses the open', () => startFakeCore(['v1'], { refuseOpen: true })],
+    ['a core that serves another version', () => startFakeCore(['v2'])],
+    ['nobody at the address of the core', undefined],
+  ] as Array<[string, (() => Promise<FakeCore>) | undefined]>) {
+    test(`with mocks and ${title}: one line and the exit code of a run without mocks, and the tests run`, async () => {
+      const core = await start?.();
+      try {
+        const env = { TESTS_CORE_URL: core?.url ?? (await closedAddress()), TESTS_MOCK_ENDPOINTS: INHERITED };
+        const without = await runMocks(env);
+        const withMocks = await runMocks({ ...env, TESTS_NODE_MOCKS: 'a' });
+        assert.deepEqual(withMocks.found, [null, null]);
+        assert.equal(withMocks.stderr.trim().split('\n').length, 1, withMocks.stderr);
+        assert.equal(withMocks.stderr, without.stderr);
+        assert.notEqual(withMocks.code, 0);
+        assert.equal(withMocks.code, without.code);
+      } finally {
+        await core?.close();
+      }
+    });
+  }
+
+  const token = 'ttr_shaped-extra-value-456';
+  for (const [title, endpoints, named] of [
+    ['an entry that is null', { a: null }, 'a'],
+    ['an entry without url', { a: { protocol: 'http' } }, 'a'],
+    ['an entry with an empty url', { a: { protocol: 'http', url: '' } }, 'a'],
+    ['an entry without protocol', { a: { url: MOCK_A.url } }, 'a'],
+    ['an entry whose url is a number', { a: { protocol: 'http', url: 7 } }, 'a'],
+    ['an entry that is a string', { a: MOCK_A.url }, 'a'],
+    ['an entry that is a list', { a: [MOCK_A] }, 'a'],
+    ['one good mock beside a bad one', { a: MOCK_A, b: { protocol: 'grpc' } }, 'b'],
+    ['a mock name that holds line breaks', { 'bad\nmock\u2028name': null }, 'bad\nmock\u2028name'],
+    ['an entry that holds a token', { a: { protocol: 'http', token } }, 'a'],
+    ['endpoints that is a string', 'no', '0'],
+    ['endpoints that is a list', [MOCK_A], '0'],
+  ] as Array<[string, unknown, string]>) {
+    test(`with mocks and ${title} the opening fails in one line and the tests run without the variable`, async () => {
+      const core = await startFakeCore(['v1'], { endpoints: endpoints as Record<string, unknown> });
+      try {
+        const run = await runMocks({ TESTS_CORE_URL: core.url, TESTS_NODE_MOCKS: 'a', TESTS_MOCK_ENDPOINTS: INHERITED });
+        assert.notEqual(run.code, 0, `${run.stdout}${run.stderr}`);
+        assert.deepEqual(run.found, [null, null], run.stderr);
+        const lines = run.stderr.trim().split(/[\n\u2028]/u);
+        assert.equal(lines.length, 1, run.stderr);
+        const quoted = JSON.stringify(named).replaceAll('\u2028', '\\u2028');
+        assert.ok(lines[0]?.includes(`no usable address for the mock ${quoted}`), run.stderr);
+        assert.ok(lines[0]?.includes('NEXT — '), run.stderr);
+        for (const value of [token, MOCK_A.url]) assert.ok(!`${run.stdout}${run.stderr}`.includes(value), run.stderr);
+        assert.deepEqual(core.calls, ['GET /v1/spec', 'POST /v1/test-runs']);
+      } finally {
+        await core.close();
+      }
+    });
+  }
+
+  test('a leg whose answer holds a null entry goes on', async () => {
+    const core = await startFakeCore(['v1'], { endpoints: { a: null } });
+    try {
+      const run = await runMocks({ TESTS_CORE_URL: core.url, TESTS_NODE_MOCKS: 'a', MOCKS_RUN_ID: 'run-fake0001', MOCKS_RUN_TOKEN: LEG_TOKEN });
+      assert.equal(run.code, 0, `${run.stdout}${run.stderr}`);
+      assert.deepEqual(run.found, [null, null]);
+      assert.equal(core.closed.length, 1);
+    } finally {
+      await core.close();
+    }
+  });
+
+  test('this reporter named twice opens two runs, as without mocks, and only one of them asks for mocks', async () => {
+    const core = await startFakeCore(['v1'], { endpoints: { a: MOCK_A }, openDelayMs: OPEN_DELAY_MS });
+    try {
+      const run = await runMocks({ TESTS_CORE_URL: core.url, TESTS_NODE_MOCKS: 'a' }, [
+        `--test-reporter=${reporterModule}`, '--test-reporter-destination=stderr',
+      ]);
+      for (const value of run.found) assert.deepEqual(JSON.parse(value ?? 'null'), { a: MOCK_A });
+      assert.deepEqual(core.mocks, [['a'], undefined]);
+      assert.equal(core.closed.length, 2);
+    } finally {
+      await core.close();
+    }
+  });
+});

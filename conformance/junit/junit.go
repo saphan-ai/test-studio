@@ -11,13 +11,14 @@ import (
 
 // Suite is a testsuite element with its testcase children, in order.
 type Suite struct {
-	XMLName  xml.Name `xml:"testsuite"`
-	Name     string   `xml:"name,attr"`
-	Tests    int      `xml:"tests,attr"`
-	Failures int      `xml:"failures,attr"`
-	Errors   int      `xml:"errors,attr"`
-	Skipped  int      `xml:"skipped,attr"`
-	Cases    []Case   `xml:"testcase"`
+	XMLName   xml.Name `xml:"testsuite"`
+	Name      string   `xml:"name,attr"`
+	Tests     int      `xml:"tests,attr"`
+	Failures  int      `xml:"failures,attr"`
+	Errors    int      `xml:"errors,attr"`
+	Skipped   int      `xml:"skipped,attr"`
+	Cases     []Case   `xml:"testcase"`
+	SystemOut string   `xml:"system-out,omitempty"`
 }
 
 // Case is one testcase element. At most one of Failure, Error and Skipped is set.

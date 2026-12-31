@@ -1,5 +1,6 @@
-// The sample project the conformance suite runs the reporter over: four items (a passing, a
-// failing and a skipped test, and one whose hook fails before its body runs).
+// The sample project the conformance suite runs the reporter over: five items (a passing, a
+// failing and a skipped test, one whose hook fails before its body runs, and one that calls its
+// mock, skipped when the run has none).
 import assert from 'node:assert/strict';
 import { beforeEach, describe, test } from 'node:test';
 import { traceHeaders } from '../../dist/tracectx.js';
@@ -27,4 +28,15 @@ describe('hook fails', () => {
   test('body never runs', () => {
     assert.fail('the body must not run');
   });
+});
+
+test('calls its mock', async (t) => {
+  const value = process.env['TESTS_MOCK_ENDPOINTS'];
+  if (value === undefined) {
+    t.skip('TESTS_MOCK_ENDPOINTS is absent: this run has no mock of its own');
+    return;
+  }
+  const mocks = JSON.parse(value) as Record<string, { protocol: string; url: string }>;
+  const response = await fetch(mocks['sample-http']?.url ?? '', { method: 'POST', headers: await traceHeaders(t, { file: import.meta.filename }), body: value });
+  assert.equal(response.ok, true);
 });

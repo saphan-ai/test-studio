@@ -1,4 +1,4 @@
-# Test runner specification, version 1.3
+# Test runner specification, version 1.4
 
 This document tells you how to write a **runner adapter**: a small piece of code that makes a test
 framework (pytest, Playwright, Go's `testing`, anything) report to a Test Studio core. You do not
@@ -22,6 +22,11 @@ changes, and what an existing adapter does is unchanged. Section 15 lists the ch
 **Version 1.3 names one optional environment variable, `TESTS_PROJECT`** (section 4). It is a minor
 change: the wire protocol is still `v1`, and an adapter that never reads the variable keeps working.
 Section 16 lists the change.
+
+**Version 1.4 names one more optional environment variable, `TESTS_MOCK_ENDPOINTS`** (section 4): it
+tells the tests of a standalone run where their mocks listen. It is a minor change: the wire protocol
+is still `v1`, and an adapter that never writes the variable keeps working. Section 17 lists the
+changes.
 
 ## 1. What an adapter does
 
@@ -127,6 +132,7 @@ a removed field or a changed meaning is `v2`.
 | `MOCKS_RUN_TOKEN` | inside a leg | the leg's run credential |
 | `MOCKS_CORE_URL` | inside a leg | base URL of the Mock Studio core |
 | `TESTS_PROJECT` | optional | the project name a core that launched the test command records the launch under; the adapter MUST send it as the `project` of the call that opens or attaches the test run, and uses its own default only when the variable is not set or is empty |
+| `TESTS_MOCK_ENDPOINTS` | optional; written by the adapter, read by the tests | for the tests of a standalone run that asked for mocks: where each mock listens, as one JSON object, mock name → `{"protocol", "url"}` |
 | `TESTS_RUN_TOKEN` | optional | a test-run credential a parent process hands to a child process of the adapter; the adapter MUST NOT put it on a command line |
 
 **The project (v1.3).** A core that launches the test command may already record the launch under a
@@ -136,6 +142,27 @@ unchanged, as `project` in `openTestRun` or `attachTestRun`; it does not replace
 own (a package name, a directory name). Only when the variable is absent or empty does the adapter use
 its own default. The variable names the project, it is not a secret, and it changes nothing else: the
 `project` field of the run result is the one the core recorded at the open or attach.
+
+**The mocks' addresses (v1.4).** The open answer's `endpoints` says where each mock of the run
+listens. An adapter MAY hand these addresses to its tests in `TESTS_MOCK_ENDPOINTS`. An adapter that
+does so keeps four rules:
+
+1. In a standalone run whose open answer names at least one mock, every test process the adapter
+   starts MUST find the variable, its value holding the `protocol` and `url` of every mock the
+   answer's `endpoints` names.
+2. In every other case, inside a leg and in a run without mocks, the variable MUST be absent from the
+   test process.
+3. An inherited `TESTS_MOCK_ENDPOINTS` MUST NOT reach a test: it holds another run's addresses.
+4. The value MUST carry `protocol` and `url` of each mock and nothing else, so that nothing beside
+   them in the answer enters a test's environment.
+
+In a standalone run that asked for mocks, an adapter that hands the addresses on treats an entry of
+`endpoints` as usable only when it is an object whose `protocol` and `url` are both non-empty
+strings, and if one entry is not, the opening fails: one line that names the mock, a nonzero exit
+code, and the variable absent from every test.
+
+An adapter that cannot set the variable before its tests start says so in its README. An adapter of
+the `import` profile cannot, because its tests ran before the run was opened.
 
 The adapter takes the leg's run id and credential from the environment and **never opens a second
 run inside a leg**: the leg's code was started with the leg's endpoints, so a run opened inside it
@@ -315,8 +342,9 @@ An adapter sets a mock's scenario **only** through the Mock Studio core's operat
 (`POST /v1/runs/{run_id}/reset`) and `announceCorrelation`
 (`POST /v1/runs/{run_id}/correlations`). The core validates the setting against the mock's manifest
 and applies it. The adapter MUST NOT call a mock's own control surface, nor any other URL of a
-mock: a mock's URL is for the system under test, not for the adapter. The conformance suite checks
-that no call reaches a mock except through the stub Mock Studio core (`mock-control-bypass`).
+mock: a mock's URL is for the system under test and for the tests, never for the adapter. The
+conformance suite checks that no call reaches a mock except through the stub Mock Studio core or as
+a test's own use of its address (`mock-control-bypass`, section 12).
 
 `announceCorrelation` is **optional** and exists for protocols that cannot carry the `traceparent`
 and `baggage` headers (ruling 13). An adapter whose test reaches the system under test over HTTP
@@ -424,10 +452,22 @@ Building the suite needs **Go 1.26 or newer** (the `go` directive of `conformanc
 go -C conformance build -o /path/to/tests-conformance ./cmd/tests-conformance
 /path/to/tests-conformance --items 4 --mode standalone -- <your adapter command> <its arguments>
 /path/to/tests-conformance --items 4 --mode leg        -- <your adapter command> <its arguments>
+/path/to/tests-conformance --version
 ```
+
+`/path/to/tests-conformance --version` prints `tests-conformance <version> (<commit>)` and exits
+0, needing neither `--spec-dir` nor an adapter command; a release build stamps both values.
 
 An adapter of the `import` profile (section 1.1) adds `--profile import` to both commands; the
 default is `--profile live`.
+
+An adapter that hands the mocks' addresses to its tests (section 4) adds `--mock-endpoints` to both
+commands. The suite then makes a sixteenth check, `mock-endpoints-handed-on`, printed last, and starts
+the adapter with an inherited `TESTS_MOCK_ENDPOINTS` that names another address,
+`/mock/inherited/sample-http`, on its stand-in server. The sample project needs a test that, when the
+variable is set, sends `POST` to the `url` of its mock, `sample-http`, with its step's `traceparent`
+and `baggage` and the variable's value, unchanged, as the body. The flag is refused with
+`--profile import` (exit 4).
 
 **Continuous integration MUST set `TESTS_CONFORMANCE_REQUIRE_SOCKETS=1` when it runs `go test` in
 `conformance/`.** The tests that start the stubs on loopback skip themselves where loopback is
@@ -496,9 +536,10 @@ The adapter's own exit status is not checked: a test framework exits non-zero wh
 | `run-result-counts` | the counts equal the steps and the results the core accepted, the verdict follows from them, and the core never refused a close as `run-result-mismatch` (ruling 1) |
 | `credential-presented` | every call that needs a credential presented its own run's |
 | `credential-not-leaked` | no credential appears in an event, the run result or the adapter's output |
-| `mock-control-bypass` | no call reached a mock's own URL |
+| `mock-control-bypass` | no call reached a mock's own URL, except a test's own use of it: a `POST` to exactly an address the suite named (the run's own, or the inherited one) with a `traceparent` the core handed out |
 | `sample-composition` | the accepted results hold at least one `pass`, one `fail` and one `skip`, and at least one request reached the stand-in system (ruling 14) |
 | `refusal-not-retried` | no request the core or the Mock Studio core refused by name was sent again unchanged (ruling 15) |
+| `mock-endpoints-handed-on` | only with `--mock-endpoints`, and last: standalone: at least one `POST` reached a mock's address of this run with a `traceparent` the core handed out and a body holding the `protocol` and `url` of every mock the open answer's `endpoints` names and nothing else, and none reached the inherited address; leg: no request reached a mock's address |
 
 A check that measures something the adapter must DO fails when there is nothing to measure: no
 events, no evidence, no request at the system under test, no step result, no run result. The four
@@ -512,7 +553,10 @@ cannot tell a retried item's attempts from separate items except by the count of
 and it cannot tell an item whose body never ran from one that failed, so the `error` and its failure
 text (ruling 5) are checked only as far as `step-result-valid` and `step-per-item` go. Under
 `--profile import` it cannot tell whether the adapter could have carried a `traceparent`, nor
-whether a `duration_ms` is the one the result file records (section 1.1).
+whether a `duration_ms` is the one the result file records (section 1.1). It cannot tell a test from
+an adapter that calls its mock itself with a step's `traceparent`. With `--mock-endpoints` it
+measures only the test that calls its mock, not every test process, and only the one mock
+`sample-http`; in a leg it sees only requests to its own stand-in server.
 
 **Mutants.** The suite's own fixture adapter (`conformance/internal/sampleadapter`, run over the
 sample project in `conformance/testdata/sample-project`) passes every check. Each mutant breaks one
@@ -539,6 +583,8 @@ rule and fails exactly one check:
 | `retry-refused-call` | a refused attach sent again unchanged | 1 | `refusal-not-retried` |
 | `event-id-reused` | one `event_id` on two different events | 1 | `events-valid` |
 | `project-ignores-launch` | an open or attach that sends the adapter's own project name though `TESTS_PROJECT` is set | 1 | `run-opened` |
+| `mock-endpoints-not-handed-on` | with `--mock-endpoints`: a standalone run whose tests are handed no address | 1 | `mock-endpoints-handed-on` |
+| `mock-endpoints-inherited` | with `--mock-endpoints`, in a leg: the inherited value reaches a test | 1 | `mock-endpoints-handed-on` |
 
 The fixture adapter also shows the rules no mutant can break alone: it attaches evidence after the
 step finished (ruling 6), reports its never-run item as one `error` step with failure text (ruling
@@ -549,7 +595,8 @@ attach, close.
 
 Run with `--profile import`, the fixture adapter runs the sample project's items first, writes a JUnit
 XML file of their outcomes and durations, and reports from that file (section 1.1); it is accepted
-in both modes, and every mutant above still fails exactly the check in its row.
+in both modes, and every mutant above that does not need `--mock-endpoints` still fails exactly the
+check in its row.
 
 ## 13. What this specification does not cover
 
@@ -642,3 +689,21 @@ The name is `TESTS_PROJECT` only, like every other variable of section 4 that th
 named by this specification. **What v1.2 passed and v1.3 fails:** nothing, unless `--launch-project` is
 given: the flag is new and its default is the old behaviour. The suite counts are fifteen checks, nineteen mutants
 and a sample project of four items.
+
+## 17. Changes in v1.4
+
+Version 1.4 names the optional environment variable `TESTS_MOCK_ENDPOINTS`. It is a minor change
+(section 3): the wire protocol is unchanged (`v1`), no request, response or schema gains a field, and
+no reason code is added.
+
+| ruling | what v1.4 states | section |
+|---|---|---|
+| 1 | an adapter MAY hand the open answer's `endpoints` to its tests in `TESTS_MOCK_ENDPOINTS`; one that does so keeps the four rules of section 4 | 4 |
+| 2 | a mock's URL is for the system under test and for the tests, never for the adapter | 8 |
+| 3 | `mock-control-bypass`, with or without the flag, lets a test's own use of its mock pass | 12 |
+| 4 | `tests-conformance --mock-endpoints` adds the check `mock-endpoints-handed-on`; the fixture adapter has two new mutants, `mock-endpoints-not-handed-on` and `mock-endpoints-inherited` | 12 |
+
+**What v1.3 passed and v1.4 fails:** nothing, unless `--mock-endpoints` is given. **What v1.3 failed
+and v1.4 passes:** an adapter whose sample test sends `POST` to exactly its mock's address with a
+`traceparent` the core handed out. The suite counts are sixteen checks (the sixteenth only with the
+flag), twenty-one mutants and a sample project of four items.

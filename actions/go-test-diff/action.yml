@@ -1,0 +1,26 @@
+name: go-test-diff
+description: Run `go test -json` on a base checkout and a tip checkout and report, as JUnit, only the reds the tip introduced.
+inputs:
+  base-dir:
+    description: The base checkout directory; `go test -json` runs here.
+    required: true
+  tip-dir:
+    description: The tip checkout directory; `go test -json` runs here.
+    required: true
+  packages:
+    description: "Which packages to check: `touched` or `all`. `touched` means the directories whose own .go files changed, were added or were deleted between base and tip; it does not include reverse dependencies (packages that import a touched one), `all` does. Discovery refuses a checkout of more than 200000 entries or deeper than 64 levels, naming the bound. A tip package that fails to load (for example an unresolved import) is a package-level red, new unless the base failed the same way. Source line numbers stay in the failure text, so an assertion that moved lines is reported as a new red: that errs toward reporting."
+    default: touched
+    required: false
+  parallel:
+    description: How many package runs execute at once.
+    default: "4"
+    required: false
+outputs:
+  junit:
+    description: Path of the JUnit report, relative to the job's work directory.
+    value: go-test-diff.junit.xml
+runs:
+  using: composite
+  steps:
+    - run: go-test-diff -base-dir ${{ inputs.base-dir }} -tip-dir ${{ inputs.tip-dir }} -packages ${{ inputs.packages }} -parallel ${{ inputs.parallel }}
+      shell: saphan-proc

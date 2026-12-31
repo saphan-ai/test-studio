@@ -86,6 +86,38 @@ node --test \
   test/*.test.ts
 ```
 
+### Where your mocks listen
+
+Name the mocks your tests need in `TESTS_NODE_MOCKS`, separated by commas:
+
+```
+TESTS_NODE_MOCKS=sample-http TEST_CORE_URL=<base URL of the core> npm test
+```
+
+In a standalone run that asked for mocks, every test file finds `TESTS_MOCK_ENDPOINTS` in its
+environment from its first line: one JSON object, mock name → `{"protocol", "url"}`, as the core
+answered it, those two fields only. Your tests read this variable; `TESTS_NODE_MOCKS` is only how
+you ask.
+
+```ts
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { traceHeaders } from 'tests-node-test-reporter/tracectx';
+
+test('calls its mock', async (t) => {
+  const value = process.env['TESTS_MOCK_ENDPOINTS'];
+  if (value === undefined) return t.skip('this run has no mock of its own');
+  const mocks = JSON.parse(value) as Record<string, { protocol: string; url: string }>;
+  const response = await fetch(mocks['sample-http']!.url, { headers: await traceHeaders(t) });
+  assert.equal(response.ok, true);
+});
+```
+
+Inside a leg, in a run without mocks, and when the run could not be opened, the variable is not
+there (inside a leg `TESTS_NODE_MOCKS` is ignored: the leg has its mocks already). A
+`TESTS_MOCK_ENDPOINTS` that the reporter's own process inherited is removed, so a test never sees
+another run's addresses.
+
 ### The environment it reads
 
 Both spellings of the core address and of the result file are read; the singular name comes first
@@ -99,6 +131,7 @@ and wins when both are set. The plural spelling is the one the specification nam
 | `MOCKS_CORE_URL` | inside a leg: must name the same service as the core's answer, or the reporter refuses with `mocks-core-mismatch` |
 | `TESTS_PROJECT` | optional: the project name a core that launched the test command records the launch under; the reporter sends it, unchanged, as the project of the test run (specification section 4, version 1.3) |
 | `TESTS_RUN_TOKEN` | a test-run credential a parent process hands down; never put on a command line |
+| `TESTS_NODE_MOCKS` | optional, a setting of this reporter: the names of the mocks a standalone run asks for, separated by commas; blanks around a name and empty entries are dropped |
 
 **How the project is named.** The test run is opened under a project name of 1 to 128 characters.
 The reporter takes, in this order: `TESTS_PROJECT` when it is set and not empty; else the `name` in
@@ -230,7 +263,8 @@ test('lists orders', async (t) => {
 ## Checking it against the conformance suite
 
 The sample project the suite runs it over is [`testdata/sample`](testdata/sample): a passing, a
-failing and a skipped test, and one whose hook fails before its body runs (4 items). The suite
+failing and a skipped test, one whose hook fails before its body runs, and one that calls its mock
+and is skipped when the run has none (5 items). The suite
 starts its stubs on loopback, so this needs a host that allows listening on `127.0.0.1`, and the Go
 toolchain to build the suite. From the repository root:
 
@@ -238,8 +272,8 @@ toolchain to build the suite. From the repository root:
 go -C conformance build -o /tmp/tests-conformance ./cmd/tests-conformance
 npm --prefix adapters/node-test install
 npm --prefix adapters/node-test run build
-/tmp/tests-conformance --items 4 --mode standalone -- node --test --test-reporter=adapters/node-test/dist/index.js adapters/node-test/testdata/sample/sample.test.ts
-/tmp/tests-conformance --items 4 --mode leg        -- node --test --test-reporter=adapters/node-test/dist/index.js adapters/node-test/testdata/sample/sample.test.ts
+TESTS_NODE_MOCKS=sample-http /tmp/tests-conformance --items 5 --mock-endpoints --pass-env TESTS_NODE_MOCKS --mode standalone -- node --test --test-reporter=adapters/node-test/dist/index.js adapters/node-test/testdata/sample/sample.test.ts
+TESTS_NODE_MOCKS=sample-http /tmp/tests-conformance --items 5 --mock-endpoints --pass-env TESTS_NODE_MOCKS --mode leg        -- node --test --test-reporter=adapters/node-test/dist/index.js adapters/node-test/testdata/sample/sample.test.ts
 ```
 
 Both must exit 0 with every check `PASS`. `npm --prefix adapters/node-test test` builds the package
@@ -267,7 +301,20 @@ where loopback or Go is missing, and fails when `TESTS_CONFORMANCE_REQUIRE_SOCKE
 - **Loading the reporter has effects.** It removes the credential variables from the process
   environment and creates a temporary directory (removed at the end of the run). That has to happen
   before the first test file starts, which is why it happens when Node loads the module.
-- **One test run per Node process.** Each `node --test` command is its own run of the core.
+- **With mocks, the test files start only after the run is opened.** The reporter opens it while
+  Node loads the reporter's module, so loading the module opens the run, and Node starts no test
+  file before the core has answered. A call is tried 3 times, each for at most 30 s, 250 ms and then
+  500 ms apart: at most 90.75 s. A core that answers nothing costs that once. The opening is three
+  calls in turn (the version, the open, the `run.opened` event), so the longest the start can wait is
+  272.25 s. Without mocks, and inside a leg, the start does not wait.
+- **With mocks under `--test-isolation=none`** the variable is there as well: the test files are
+  loaded after the wait.
+- **With `--watch`** the reporter is not loaded again: the one run stays open across the restarts,
+  every restart finds the same addresses, and the mocks are not reset between them. Stopping the watch
+  with Ctrl-C does not close that run; that is so without mocks too.
+- **One test run per reporter named.** Each `node --test` command is its own run of the core. Naming
+  this reporter twice in one command opens two runs; with `TESTS_NODE_MOCKS` only the first asks for
+  mocks, and the tests are given its addresses.
 - **A core that is down does not stop the tests.** They run, and the process exits non-zero.
 - **Transport failures are retried; refusals are not.** A call that gets no answer or a `5xx` is
   tried up to 3 times, 250 ms and then 500 ms apart. A `4xx` refusal is a decision and is printed

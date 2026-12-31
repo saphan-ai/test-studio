@@ -2,6 +2,7 @@
 // against an adapter's sample project. Usage:
 //
 //	tests-conformance --items N [--mode standalone|leg] [--profile live|import] [--spec-dir DIR] [--timeout 120s]
+//	    [--mock-endpoints]
 //	    [--wait-delay 5s] [--pass-env NAME[,NAME...]] -- COMMAND [ARGS...]
 //
 // It prints one line per check and exits 0, 1, 2, 3 or 4 (spec/TEST_RUNNER_V1.md, "Running the suite").
@@ -19,6 +20,15 @@ import (
 	"github.com/saphan-ai/test-studio/conformance/internal/schemas"
 	"github.com/saphan-ai/test-studio/conformance/internal/stubs"
 )
+
+// version and commit are set at build time with -ldflags -X main.version=… -X main.commit=….
+var (
+	version = "dev"
+	commit  = "unknown"
+)
+
+// versionLine is what --version prints.
+func versionLine() string { return fmt.Sprintf("tests-conformance %s (%s)", version, commit) }
 
 func main() { os.Exit(run(os.Args[1:])) }
 
@@ -42,12 +52,22 @@ func run(args []string) int {
 	waitDelay := fs.Duration("wait-delay", harness.DefaultWaitDelay, "how long to wait, after the adapter's command ends or is killed, for a descendant that still holds its output")
 	passEnv := fs.String("pass-env", "", "comma-separated names of host environment variables to keep in the adapter's environment, besides the defaults the specification lists")
 	launchProject := fs.String("launch-project", "", "put this project name in the adapter's environment as TESTS_PROJECT, and require the adapter to send it as the test run's project (an adapter that reads the variable passes it; leave empty to skip)")
+	mockEndpoints := fs.Bool("mock-endpoints", false, "also check that the tests of a standalone run are handed their mocks' addresses in TESTS_MOCK_ENDPOINTS (not with --profile import)")
+	showVersion := fs.Bool("version", false, "print the version and the commit, then exit (needs no adapter and no spec directory)")
 	if err := fs.Parse(args); err != nil {
 		return harness.ExitUsage
+	}
+	if *showVersion {
+		fmt.Println(versionLine())
+		return harness.ExitPass
 	}
 	if fs.NArg() == 0 || (*mode != string(stubs.ModeStandalone) && *mode != string(stubs.ModeLeg)) ||
 		(*profile != checks.ProfileLive && *profile != checks.ProfileImport) {
 		fmt.Fprintln(os.Stderr, "usage: tests-conformance --items N [--mode standalone|leg] [--profile live|import] [--spec-dir DIR] -- COMMAND [ARGS...]")
+		return harness.ExitUsage
+	}
+	if *mockEndpoints && *profile == checks.ProfileImport {
+		fmt.Fprintln(os.Stderr, "tests-conformance:", harness.MockEndpointsImportRefusal)
 		return harness.ExitUsage
 	}
 	dir, err := schemas.FindSpecDir(*specDir, ".")
@@ -56,7 +76,7 @@ func run(args []string) int {
 		return harness.ExitUsage
 	}
 	rep, err := harness.Run(context.Background(), harness.Config{
-		Command: fs.Args(), Mode: stubs.Mode(*mode), Profile: *profile, Items: *items, SpecDir: dir, Timeout: *timeout, LaunchProject: *launchProject,
+		Command: fs.Args(), Mode: stubs.Mode(*mode), Profile: *profile, Items: *items, SpecDir: dir, Timeout: *timeout, LaunchProject: *launchProject, MockEndpoints: *mockEndpoints,
 		Hosts: &harness.LoopbackHosts{}, Launcher: harness.ExecLauncher{WaitDelay: *waitDelay, PassEnv: splitNames(*passEnv)},
 	})
 	if err != nil {

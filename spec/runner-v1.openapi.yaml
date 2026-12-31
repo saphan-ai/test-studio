@@ -247,7 +247,7 @@ components:
         mocks_core_url: { type: string, description: Base URL of the Mock Studio core. }
         endpoints:
           type: object
-          description: mock name → { protocol, url }. The system under test uses them; the adapter never calls them.
+          description: mock name → { protocol, url }. The system under test and the tests use them; the adapter never calls them, and MAY hand them to the tests of a standalone run in TESTS_MOCK_ENDPOINTS (specification section 4).
           additionalProperties:
             type: object
             required: [protocol, url]

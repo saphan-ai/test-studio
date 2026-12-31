@@ -32,3 +32,11 @@ test.skip('is skipped', () => {
 brokenFixture('fixture fails', async ({ database }) => {
   expect(database).toBe('never reached');
 });
+
+test('calls its mock', async ({ request }, testInfo) => {
+  const value = process.env['TESTS_MOCK_ENDPOINTS'];
+  test.skip(value === undefined, 'TESTS_MOCK_ENDPOINTS is absent: this run has no mock of its own');
+  const mocks = JSON.parse(value ?? '') as Record<string, { protocol: string; url: string }>;
+  const response = await request.post(mocks['sample-http']?.url ?? '', { headers: await traceHeaders(testInfo), data: value });
+  expect(response.ok()).toBe(true);
+});

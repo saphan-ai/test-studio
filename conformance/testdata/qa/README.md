@@ -18,3 +18,16 @@ Hand-written k6 `--summary-export` documents in the structure k6 documents, and 
 | `budgets-unknown-key.yaml` | any | exit 2, names `qa.budget.latency_p77_ms` |
 | `budgets-negative.yaml` | any | exit 2, names `qa.budget.error_rate` |
 | `budgets-malformed.yaml` | any | exit 2, YAML error |
+| `pprof-top-cpu-ok.txt` | `--open-model` and the three process flags | exit 0, one `processes` entry, `cpu_seconds` 0.09 |
+| `pprof-top-unit-ns.txt` | reader | 2000000ns = 0.002 seconds |
+| `pprof-top-unit-us.txt` | reader | 500us = 0.0005 seconds |
+| `pprof-top-unit-ms.txt` | reader | 100ms = 0.1 seconds |
+| `pprof-top-unit-s.txt` | reader | 1.55s = 1.55 seconds |
+| `pprof-top-unit-hrs.txt` | reader | 2hrs = 7200 seconds |
+| `pprof-top-no-total.txt` | the three process flags | exit 2, names the file and the missing `Total samples` line |
+| `pprof-top-two-totals.txt` | the three process flags | exit 2, names the file and two `Total samples` lines |
+| `pprof-top-unknown-unit.txt` | the three process flags | exit 2, names the file and the unknown unit |
+| `pprof-top-not-cpu.txt` | the three process flags | exit 2, names the file and that the sample type is not CPU time |
+| `pprof-top-negative.txt` | the three process flags | exit 2, names the file and the negative number |
+| `pprof-top-nan.txt` | the three process flags | exit 2, names the file and the non-finite number |
+| `budgets-process-cpu.yaml` | `--open-model`, no profile | exit 2, names `qa.budget.process_cpu_seconds_max` |

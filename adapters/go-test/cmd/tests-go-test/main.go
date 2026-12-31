@@ -1,12 +1,13 @@
 // Command tests-go-test runs a Go package's tests and reports every test to a Test Studio core,
 // following the test runner specification v1. Usage:
 //
-//	tests-go-test [-project NAME] [-mock NAME]... [packages] [-- go test flags]
+//	tests-go-test [-project NAME] [-mock NAME]... [-scenarios FILE] [-per-package] [packages] [-- go test flags]
 package main
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -45,6 +46,15 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 	project := fs.String("project", "", "project name reported to the core (default: the Go module path)")
 	var mocks mockList
 	fs.Var(&mocks, "mock", "a mock to ask for when a standalone test run is opened; repeatable")
+	perPackage := fs.Bool("per-package", false, "run one go test process per package; no per-test trace context")
+	var scenarios string
+	fs.Func("scenarios", "a file that names the mock scenario a test needs; not with -per-package", func(v string) error {
+		if v == "" { // an empty name, from an unset shell variable say, must not read as "no file"
+			return errors.New("it names no file")
+		}
+		scenarios = v
+		return nil
+	})
 	if err := fs.Parse(own); err != nil {
 		return reporter.ExitRefused
 	}
@@ -61,7 +71,8 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 		*project = defaultProject(ctx, runner.Environ)
 	}
 	return reporter.Run(ctx, reporter.Config{
-		Environ: environ, Project: *project, Mocks: mocks, Stdout: stdout, Stderr: stderr, Runner: runner,
+		Environ: environ, Project: *project, Mocks: mocks, Stdout: stdout, Stderr: stderr, Runner: runner, PerPackage: *perPackage,
+		Scenarios: scenarios,
 	})
 }
 

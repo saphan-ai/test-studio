@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -41,6 +42,24 @@ func TestARefusedGoFlagEndsTheRunBeforeTheCoreIsCalled(t *testing.T) {
 		}
 		if !strings.Contains(stderr.String(), "-"+name) || !strings.Contains(stderr.String(), "NEXT") {
 			t.Errorf("%s: the refusal %q does not name the flag and the next act", flag, stderr.String())
+		}
+	}
+}
+
+// The core URL accepts no connection, so exit 2 means it was not called.
+func TestAScenariosFileThatIsNotThereEndsTheRunBeforeTheCoreIsCalled(t *testing.T) {
+	absent := filepath.Join(t.TempDir(), "absent.json")
+	for name, c := range map[string]struct {
+		args []string
+		want string
+	}{
+		"a missing file": {[]string{"-scenarios", absent}, "absent.json"},
+		"an empty name":  {[]string{"-scenarios", ""}, "-scenarios"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), append(c.args, "-project", "p"), []string{"TESTS_CORE_URL=http://127.0.0.1:1"}, &stdout, &stderr)
+		if code != reporter.ExitRefused || !strings.Contains(stderr.String(), c.want) {
+			t.Errorf("%s: exit %d, want %d naming %q\n%s", name, code, reporter.ExitRefused, c.want, stderr.String())
 		}
 	}
 }

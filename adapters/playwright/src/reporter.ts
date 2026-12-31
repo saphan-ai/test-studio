@@ -13,7 +13,8 @@ import type {
   TestResult,
   TestStep,
 } from '@playwright/test/reporter';
-import { CoreClient, type Answer } from './client.ts';
+import { CoreClient, type Answer, type Request } from './client.ts';
+import { askFromThread, OPENING_WAIT_MS, OpeningError } from './opening.ts';
 import { collectEvidence, DEFAULT_MAX_EVIDENCE_BYTES, sha256, type AttachmentLike, type EvidenceItem } from './evidence.ts';
 import { mapOutcome, stripAnsi, type Mapped } from './outcome.ts';
 import { projectName } from './project.ts';
@@ -23,9 +24,11 @@ import {
   ADAPTER_VERSION,
   addResult,
   emptyCounts,
+  encodeEndpoints,
   ENV_CORE_URL,
   ENV_LEG_RUN_ID,
   ENV_LEG_TOKEN,
+  ENV_MOCK_ENDPOINTS,
   ENV_MOCKS_CORE_URL,
   ENV_RESULT_FILE,
   ENV_RUN_TOKEN,
@@ -34,6 +37,7 @@ import {
   HEADER_STEP_ID,
   SPEC_VERSION,
   timestamp,
+  unusableMock,
   verdictOf,
   type Counts,
   type OpenedRun,
@@ -134,6 +138,8 @@ export default class TestStudioReporter implements Reporter {
     // The tests' workers are forked from this process: they must never inherit a credential.
     delete process.env['MOCKS_RUN_TOKEN']; // ENV_LEG_TOKEN
     delete process.env['TESTS_RUN_TOKEN']; // ENV_RUN_TOKEN
+    // An inherited value holds another run's addresses; only this run's opening may set it.
+    delete process.env['TESTS_MOCK_ENDPOINTS']; // ENV_MOCK_ENDPOINTS
     this.client = new CoreClient({ redact: (s) => this.redact(s), say: (l) => this.say(l) });
   }
 
@@ -148,7 +154,11 @@ export default class TestStudioReporter implements Reporter {
     this.stepDir = mkdtempSync(path.join(tmpdir(), 'tests-playwright-'));
     process.env[ENV_STEP_FILE] = path.join(this.stepDir, STEP_FILE_NAME);
     this.registerItems(suite.allTests());
-    this.enqueue(() => this.begin());
+    // Only a standalone run that asks for mocks has addresses to hand to its tests, so only it
+    // holds Playwright here until the run is open.
+    const early = (this.env[ENV_LEG_RUN_ID] ?? '') === '' && (this.options.mocks?.length ?? 0) > 0;
+    const opened = early ? this.openBeforeWorkers() : undefined;
+    this.enqueue(() => this.begin(opened));
   }
 
   onTestBegin(test: TestCase): void {
@@ -200,28 +210,73 @@ export default class TestStudioReporter implements Reporter {
 
   /** Runs one stage after the stages before it; a stage that throws makes the run fail, never vanish. */
   private enqueue(stage: () => Promise<void>): void {
-    this.queue = this.queue.then(stage).catch((err: unknown) => {
-      this.fatal = true;
-      this.say(`the reporter stopped: ${err instanceof Error ? err.message : String(err)}`);
-    });
+    this.queue = this.queue.then(stage).catch((err: unknown) => this.stopped(err));
   }
 
-  private async begin(): Promise<void> {
+  /** Says that a stage threw, which makes the run fail. */
+  private stopped(err: unknown): void {
+    this.fail(`the reporter stopped: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  /** Starts the run's steps. `openedEarly` says how the opening went when it was already made. */
+  private async begin(openedEarly: boolean | undefined): Promise<void> {
     try {
-      if (await this.open()) await this.startSteps();
+      if (openedEarly ?? (await this.openQueued())) {
+        await this.emit('run.opened', '', '', `test run opened for project ${this.project}`);
+        await this.startSteps();
+      }
     } finally {
       this.publishSteps();
     }
   }
 
-  /** Negotiates the version and opens (or attaches to) the test run. Returns false after saying why not. */
-  private async open(): Promise<boolean> {
+  /** Opens the run from the queue, while Playwright goes on. */
+  private async openQueued(): Promise<boolean> {
+    const conversation = this.open();
+    let turn = conversation.next();
+    while (turn.done !== true) turn = conversation.next(await this.client.send(turn.value));
+    return turn.value;
+  }
+
+  /**
+   * Opens the run while `onBegin` blocks, so that the workers, forked when it returns, find where
+   * the run's mocks listen. A thread carries each request; this thread judges the answers.
+   */
+  private openBeforeWorkers(): boolean {
+    const deadline = Date.now() + OPENING_WAIT_MS;
+    try {
+      const conversation = this.open();
+      let turn = conversation.next();
+      while (turn.done !== true) {
+        const { answer, lines } = askFromThread(turn.value, deadline - Date.now());
+        for (const line of lines) this.say(line);
+        turn = conversation.next(answer);
+      }
+      const endpoints = encodeEndpoints(this.opened?.endpoints);
+      if (endpoints !== undefined) process.env[ENV_MOCK_ENDPOINTS] = endpoints;
+      return turn.value;
+    } catch (err) {
+      if (err instanceof OpeningError) {
+        this.fail(`the test run was not opened before the tests started (${err.message}), so they run without ${ENV_MOCK_ENDPOINTS}. NEXT — check ${ENV_CORE_URL}.`);
+      } else {
+        this.stopped(err);
+      }
+      return false;
+    }
+  }
+
+  /**
+   * Negotiates the version and opens (or attaches to) the test run. Returns false after saying why
+   * not. It yields each request and is given its answer, so that whoever carries the requests, the
+   * answers are judged here.
+   */
+  private *open(): Generator<Request, boolean, Answer> {
     const coreURL = (this.env[ENV_CORE_URL] ?? '').replace(/\/+$/u, '');
     if (coreURL === '') {
       this.fail(`${ENV_CORE_URL} is not set, so there is no Test Studio core to report to. NEXT — set it to the core's base URL.`);
       return false;
     }
-    const spec = await this.client.send({ method: 'GET', url: `${coreURL}/v1/spec` });
+    const spec = yield { method: 'GET', url: `${coreURL}/v1/spec` };
     if (spec.status !== 200) {
       this.fail(`the core's GET /v1/spec could not be read (status ${spec.status}, error ${spec.error ?? 'none'}), so no version was agreed. NEXT — check ${ENV_CORE_URL}.`);
       return false;
@@ -232,17 +287,16 @@ export default class TestStudioReporter implements Reporter {
       return false;
     }
     this.coreURL = coreURL;
-    return this.openRun();
+    return yield* this.openRun();
   }
 
-  private async openRun(): Promise<boolean> {
+  private *openRun(): Generator<Request, boolean, Answer> {
     const headers = { [HEADER_SPEC_VERSION]: SPEC_VERSION };
     const leg = this.env[ENV_LEG_RUN_ID] ?? '';
     const linesBefore = this.lines;
-    const answer =
-      leg === ''
-        ? await this.client.send({ method: 'POST', url: `${this.coreURL}/v1/test-runs`, headers, json: { project: this.project, ...(this.options.mocks?.length ? { mocks: this.options.mocks } : {}) } })
-        : await this.client.send({ method: 'POST', url: `${this.coreURL}/v1/runs/${encodeURIComponent(leg)}/test-runs`, token: this.env[ENV_LEG_TOKEN] ?? '', headers, json: { project: this.project } });
+    const answer = yield leg === ''
+      ? { method: 'POST', url: `${this.coreURL}/v1/test-runs`, headers, json: { project: this.project, ...(this.options.mocks?.length ? { mocks: this.options.mocks } : {}) } }
+      : { method: 'POST', url: `${this.coreURL}/v1/runs/${encodeURIComponent(leg)}/test-runs`, token: this.env[ENV_LEG_TOKEN] ?? '', headers, json: { project: this.project } };
     const opened = answer.status === 201 ? (JSON.parse(answer.body) as OpenedRun) : undefined;
     if (opened === undefined || !opened.test_run_id || !opened.credential) {
       if (this.lines > linesBefore) {
@@ -262,8 +316,13 @@ export default class TestStudioReporter implements Reporter {
       this.fail(`refused [mocks-core-mismatch]: ${ENV_MOCKS_CORE_URL} is ${mocksEnv} and the core's answer names ${mocksAnswer}, which must be one service. NEXT — start the leg again with matching endpoints.`);
       return false;
     }
+    const unusable = leg === '' && this.options.mocks?.length ? unusableMock(opened.endpoints) : undefined;
+    if (unusable !== undefined) {
+      // Before `opened` is kept and the variable set: the tests run, and the core is sent nothing more.
+      this.fail(`the core's answer gives no usable address for the mock ${unusable}, so the tests run without ${ENV_MOCK_ENDPOINTS}. NEXT — check the core at ${ENV_CORE_URL}: each mock of its answer needs a protocol and a url.`);
+      return false;
+    }
     this.opened = opened;
-    await this.emit('run.opened', '', '', `test run opened for project ${this.project}`);
     return true;
   }
 
